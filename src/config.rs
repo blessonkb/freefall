@@ -26,6 +26,16 @@ pub const DEFAULT_MIC: bool = true;
 pub const DEFAULT_AUTO_UPDATE: bool = true;
 pub const PLANNER_INTERVAL: std::ops::RangeInclusive<u64> = 5..=3600;
 
+/// Local pacing only. Keep the original direct moves unless explicitly enabled.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionSpeed {
+    Deliberate,
+    Balanced,
+    #[default]
+    Fast,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReviewChange {
@@ -254,6 +264,8 @@ pub struct ConfigFile {
     pub ios_mjpeg_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ios_view: Option<IosView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub windows_action_speed: Option<ActionSpeed>,
     #[serde(skip_serializing_if = "Actions::is_empty")]
     pub(crate) actions: Actions,
 }
@@ -640,6 +652,7 @@ mod tests {
             ios_wda_url: Some("http://127.0.0.1:8100".into()),
             ios_mjpeg_url: Some("off".into()),
             ios_view: Some(IosView::Text),
+            windows_action_speed: Some(ActionSpeed::Balanced),
             actions: Actions::default(),
         };
         cfg.set_wake_config(&WakeConfig {

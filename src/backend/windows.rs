@@ -61,6 +61,7 @@ pub struct Windows {
     monitor: Monitor,
     cursor: Cursor,
     enigo: Option<Arc<Mutex<Enigo>>>,
+    pub(super) speed: ActionSpeed,
     buttons: BTreeSet<String>,
     held_keys: Vec<EnigoKey>,
     #[cfg(test)]
@@ -75,6 +76,37 @@ pub struct Windows {
     pending_keys: Vec<EnigoKey>,
 }
 
+use crate::config::ActionSpeed;
+
+impl ActionSpeed {
+    fn steps(self, dragging: bool) -> u32 {
+        match (self, dragging) {
+            (Self::Fast, false) => 1,
+            (Self::Fast, true) | (Self::Balanced, false) => 8,
+            (Self::Balanced, true) | (Self::Deliberate, false) => 16,
+            (Self::Deliberate, true) => 24,
+        }
+    }
+
+    fn interval(self) -> Duration {
+        Duration::from_millis(match self {
+            Self::Deliberate => 80,
+            Self::Balanced => 35,
+            Self::Fast => 0,
+        })
+    }
+}
+
+fn waypoint(start: Cursor, end: Cursor, step: u32, steps: u32) -> Cursor {
+    let n = u64::from(steps);
+    let i = u64::from(step);
+    let axis = |a: u32, b: u32| ((u64::from(a) * (n - i) + u64::from(b) * i + n / 2) / n) as u32;
+    Cursor {
+        x: axis(start.x, end.x),
+        y: axis(start.y, end.y),
+    }
+}
+
 enum HeldInput<'a> {
     Key(EnigoKey),
     Button(&'a str),
@@ -86,6 +118,7 @@ impl Windows {
             cursor: Cursor::center(monitor.screen),
             monitor,
             enigo: None,
+            speed: ActionSpeed::default(),
             buttons: BTreeSet::new(),
             held_keys: vec![],
             #[cfg(test)]
@@ -357,10 +390,74 @@ impl Windows {
         self.press(key, mods).await
     }
 
+    fn motion_origin(&self) -> Cursor {
+        #[cfg(windows)]
+        if self.speed != ActionSpeed::Fast {
+            #[cfg(test)]
+            if self.key_events.is_some() {
+                return self.cursor;
+            }
+            use windows_sys::Win32::{Foundation::POINT, UI::WindowsAndMessaging::GetCursorPos};
+            let mut point = POINT::default();
+            // A local move or a display change can make the last target stale.
+            if unsafe { GetCursorPos(&mut point) } != 0 {
+                let origin = self.monitor.position(Cursor { x: 0, y: 0 });
+                let (width, height) = *self.monitor.dimensions.read().unwrap();
+                let screen = self.monitor.screen;
+                let axis = |value: i32, offset: i32, pixels: u32, extent: u32| {
+                    let position = i64::from(value) - i64::from(offset);
+                    (position as f64 * f64::from(extent) / f64::from(pixels.max(1)))
+                        .round()
+                        .clamp(0., f64::from(extent.saturating_sub(1))) as u32
+                };
+                return Cursor {
+                    x: axis(point.x, origin.0, width, screen.width),
+                    y: axis(point.y, origin.1, height, screen.height),
+                };
+            }
+        }
+        self.cursor
+    }
+
+    async fn glide(&mut self, end: Cursor, drag: bool) -> Result<()> {
+        let start = self.motion_origin();
+        let steps = self.speed.steps(drag);
+        for step in 1..=steps {
+            if steps > 1 {
+                sleep(Duration::from_millis(15)).await;
+            }
+            self.move_to(waypoint(start, end, step, steps)).await?;
+        }
+        Ok(())
+    }
+
+    async fn paced_text(&mut self, text: &str) -> Result<()> {
+        let size = match self.speed {
+            ActionSpeed::Fast => return self.type_text(text).await,
+            ActionSpeed::Balanced => 12,
+            ActionSpeed::Deliberate => 4,
+        };
+        // Normalize before splitting so a CRLF at a boundary still yields one Return.
+        ensure!(!text.contains('\0'), "Invalid text");
+        let normalized = text.replace("\r\n", "\n");
+        // Keep long pastes bounded to 24 groups regardless of the text length.
+        let size = size.max(normalized.chars().count().div_ceil(24));
+        let mut rest = normalized.as_str();
+        while !rest.is_empty() {
+            let end = rest.char_indices().nth(size).map_or(rest.len(), |(i, _)| i);
+            self.type_text(&rest[..end]).await?;
+            rest = &rest[end..];
+            if !rest.is_empty() {
+                sleep(self.speed.interval()).await;
+            }
+        }
+        Ok(())
+    }
+
     async fn drag(&mut self, cmd: &Value, button: &str) -> Result<()> {
         keys::enigo_button(button)?;
         if let Some(start) = cmd.get("from") {
-            self.move_to(self.cursor.target(start, self.monitor.screen)?)
+            self.glide(self.cursor.target(start, self.monitor.screen)?, false)
                 .await?;
         }
         let target = cmd.get("to").unwrap_or(cmd);
@@ -370,15 +467,7 @@ impl Windows {
         let start = self.cursor;
         let end = start.target(target, self.monitor.screen)?;
         self.hold_input(HeldInput::Button(button), true).await?;
-        for i in 1..=8 {
-            sleep(Duration::from_millis(15)).await;
-            let interpolate = |x: u32, y: u32| (x * (8 - i) + y * i + 4) / 8;
-            self.move_to(Cursor {
-                x: interpolate(start.x, end.x),
-                y: interpolate(start.y, end.y),
-            })
-            .await?;
-        }
+        self.glide(end, true).await?;
         self.hold_input(HeldInput::Button(button), false).await
     }
 
@@ -482,7 +571,7 @@ impl Windows {
         let button = cmd["button"].as_str().unwrap_or("left");
         match kind {
             "computer.move" => {
-                self.move_to(self.cursor.target(cmd, self.monitor.screen)?)
+                self.glide(self.cursor.target(cmd, self.monitor.screen)?, false)
                     .await?
             }
             "computer.click" => {
@@ -494,11 +583,14 @@ impl Windows {
                 ensure!((1..=3).contains(&count), "Invalid click count");
                 keys::enigo_button(button)?;
                 if cmd.get("x").is_some() || cmd.get("y").is_some() {
-                    self.move_to(self.cursor.target(cmd, self.monitor.screen)?)
+                    self.glide(self.cursor.target(cmd, self.monitor.screen)?, false)
                         .await?;
                 }
                 self.start_pointer_modifiers().await?;
-                for _ in 0..count {
+                for click in 0..count {
+                    if click > 0 && !self.speed.interval().is_zero() {
+                        sleep(self.speed.interval()).await;
+                    }
                     self.button(button, true).await?;
                     self.button(button, false).await?;
                 }
@@ -516,7 +608,7 @@ impl Windows {
                 let (dx, raw_dy) = keys::scroll(cmd);
                 let dy = if vertical || legacy { raw_dy } else { 0 };
                 if !legacy && (cmd.get("x").is_some() || cmd.get("y").is_some()) {
-                    self.move_to(self.cursor.target(cmd, self.monitor.screen)?)
+                    self.glide(self.cursor.target(cmd, self.monitor.screen)?, false)
                         .await?;
                 }
                 #[cfg(test)]
@@ -552,7 +644,7 @@ impl Windows {
                     let button = button.to_ascii_lowercase();
                     keys::enigo_button(&button)?;
                     if down && (cmd.get("x").is_some() || cmd.get("y").is_some()) {
-                        self.move_to(self.cursor.target(cmd, self.monitor.screen)?)
+                        self.glide(self.cursor.target(cmd, self.monitor.screen)?, false)
                             .await?;
                     }
                     self.hold_input(HeldInput::Button(&button), down).await?;
@@ -570,7 +662,7 @@ impl Windows {
             }
             "computer.hotkey" => self.hotkey(cmd).await?,
             "computer.text" => {
-                self.type_text(cmd["text"].as_str().context("Missing text")?)
+                self.paced_text(cmd["text"].as_str().context("Missing text")?)
                     .await?
             }
             "computer.inspect" => println!("[COMMAND OUTPUT] {}", self.inspect()),
@@ -812,6 +904,70 @@ mod tests {
         assert!(win.enigo.is_none());
 
         win.reset().await;
+        Ok(())
+    }
+
+    #[test]
+    fn motion_is_monotone_and_lands_on_the_exact_target() {
+        let start = Cursor { x: 0, y: u32::MAX };
+        let end = Cursor { x: u32::MAX, y: 7 };
+        for mode in [
+            ActionSpeed::Fast,
+            ActionSpeed::Balanced,
+            ActionSpeed::Deliberate,
+        ] {
+            for drag in [false, true] {
+                let n = mode.steps(drag);
+                let mut previous = start;
+                for i in 1..=n {
+                    let next = waypoint(start, end, i, n);
+                    assert!(next.x >= previous.x && next.y <= previous.y);
+                    previous = next;
+                }
+                assert_eq!(previous, end);
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn long_pastes_do_not_add_unbounded_delays() -> Result<()> {
+        let mut win = recording_input();
+        win.speed = ActionSpeed::Deliberate;
+        let text = "🌍".repeat(8192);
+        let start = tokio::time::Instant::now();
+        win.paced_text(&text).await?;
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert_eq!(win.text_events.unwrap().concat(), text);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pacing_preserves_drag_click_and_unicode_text() -> Result<()> {
+        let mut previous = Duration::ZERO;
+        for mode in [
+            ActionSpeed::Fast,
+            ActionSpeed::Balanced,
+            ActionSpeed::Deliberate,
+        ] {
+            let mut win = recording_input();
+            win.speed = mode;
+            let start = tokio::time::Instant::now();
+            win.execute("computer.move", &json!({"x":5, "y":9})).await?;
+            win.execute("computer.drag", &json!({"x":1187, "y":2}))
+                .await?;
+            assert_eq!(win.cursor, Cursor { x: 1187, y: 2 });
+            win.execute("computer.click", &json!({"count":2})).await?;
+            assert!(win.buttons.is_empty());
+            win.execute("computer.text", &json!({"text":"汉字🙂\r\nabcdefghijklm"}))
+                .await?;
+            assert_eq!(win.text_events.unwrap().concat(), "汉字🙂abcdefghijklm");
+            assert_eq!(
+                win.key_events.unwrap(),
+                [(EnigoKey::Return, Direction::Click)]
+            );
+            assert!(start.elapsed() > previous);
+            previous = start.elapsed();
+        }
         Ok(())
     }
 
