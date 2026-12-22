@@ -4173,6 +4173,14 @@ impl BarApp {
                 && matches!(self.state.status_tone, Tone::Warning | Tone::Error))
     }
 
+    fn show_status(ui: &mut egui::Ui, text: RichText) {
+        ui.add(egui::Label::new(text.clone()).truncate())
+            .on_hover_ui(|ui| {
+                ui.set_max_width(360.);
+                ui.add(egui::Label::new(text).wrap());
+            });
+    }
+
     /// Close, expand/collapse, session and mic buttons, laid out right to left.
     /// Returns the left edge of the mic button.
     fn window_controls(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) -> f32 {
@@ -4200,7 +4208,9 @@ impl BarApp {
         let toggle = round_button(
             ui,
             p.ghost_tint(),
-            Lead::Expand { open: expanded },
+            Lead::Expand {
+                progress: disclosure_progress(ctx, expanded, ui.style().animation_time),
+            },
             if expanded {
                 "Hide controls"
             } else {
@@ -4213,6 +4223,12 @@ impl BarApp {
             "Show controls and log"
         });
         if toggle.clicked() {
+            let prompt = egui::Id::unique("bar_prompt");
+            if toggle.clicked_by(egui::PointerButton::Primary)
+                && ctx.memory(|m| m.had_focus_last_frame(prompt))
+            {
+                ctx.memory_mut(|m| m.request_focus(prompt));
+            }
             if expanded {
                 self.flush_settings(ctx);
             }
@@ -4289,6 +4305,8 @@ impl BarApp {
         let input = ui.add_sized(
             Vec2::new(ui.available_width(), ButtonSpec::CLOSE.height),
             TextEdit::singleline(draft)
+                // Use one selection and undo history in both layouts.
+                .id(egui::Id::unique("bar_prompt"))
                 .font(FontId::proportional(14.5))
                 .hint_text(RichText::new(hint).color(p.faint))
                 .frame(
@@ -4486,12 +4504,12 @@ impl BarApp {
             if self.state.double_escape.armed_at(now)
                 && let Some(status) = self.status_text(now)
             {
-                ui.add(egui::Label::new(status).truncate());
+                Self::show_status(ui, status);
             }
         } else if self.status_needs_attention(now)
             && let Some(status) = self.status_text(now)
         {
-            ui.add(egui::Label::new(status).truncate());
+            Self::show_status(ui, status);
         }
         self.planner_controls(ui);
         if self.state.sign_in.is_visible() {
@@ -5336,7 +5354,7 @@ impl BarApp {
                 ui.add_space(4.0);
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     let status = self.status_text(now).unwrap_or_default();
-                    ui.add(egui::Label::new(status).truncate());
+                    Self::show_status(ui, status);
                 });
             });
         });
@@ -7619,7 +7637,7 @@ enum Lead {
     Send,
     /// Window expand and collapse: points down when closed, up when open.
     Expand {
-        open: bool,
+        progress: f32,
     },
     Cross,
     Mic {
@@ -7816,8 +7834,8 @@ fn button_raw(
                     stroke,
                 ));
             }
-            Lead::Expand { open } => {
-                let dy = if open { -2.0 } else { 2.0 };
+            Lead::Expand { progress } => {
+                let dy = 2.0 - 4.0 * progress;
                 let points = vec![
                     center + Vec2::new(-4.0, -dy),
                     center + Vec2::new(0.0, dy),
@@ -8171,6 +8189,38 @@ fn mic_button(ui: &mut egui::Ui, p: &Palette, state: &BarState, level: f32) -> e
     let response = button_raw(ui, "", tint, lead, true, ButtonSpec::CLOSE);
     response.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, on, "Mic"));
     response.on_hover_text(hint)
+}
+
+// Animate only the indicator. Moving or resizing the native window on
+// interpolated frames can put Stop under a pointer aimed at another button.
+fn disclosure_progress(ctx: &egui::Context, expanded: bool, seconds: f32) -> f32 {
+    #[cfg(windows)]
+    let enabled = {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
+        };
+        let mut animate = 0_i32;
+        // SAFETY: this query writes a BOOL into the supplied local variable.
+        unsafe {
+            SystemParametersInfoW(
+                SPI_GETCLIENTAREAANIMATION,
+                0,
+                std::ptr::addr_of_mut!(animate).cast(),
+                0,
+            ) != 0
+                && animate != 0
+        }
+    };
+    #[cfg(not(windows))]
+    let enabled = true;
+    if !enabled || seconds <= 0. {
+        return if expanded { 1. } else { 0. };
+    }
+    ctx.animate_bool_with_time(
+        egui::Id::unique("bar_disclosure"),
+        expanded,
+        seconds.min(0.15),
+    )
 }
 
 fn primary_session_button(ui: &mut egui::Ui, p: &Palette, state: &BarState) -> egui::Response {
@@ -11927,6 +11977,56 @@ mod tests {
         assert!(exit.quit);
         assert_eq!(exit.action, Some(BarAction::Shutdown));
         Ok(())
+    }
+
+    #[test]
+    fn prompt_selection_survives_both_layout_changes_at_different_scales() {
+        for theme in ["light", "dark"] {
+            let ctx = egui::Context::default();
+            let opts = Options::parse_from(["freefall", "--bar", "--bar-theme", theme]);
+            let (mut app, _actions) = test_bar_app(&ctx, opts);
+            configure_visuals(&ctx, &app.palette);
+            app.state.prompt_draft = "未发送 ".repeat(120);
+            let id = egui::Id::unique("bar_prompt");
+            for (index, expanded) in [false, true, false].into_iter().enumerate() {
+                app.state.expanded = expanded;
+                ctx.set_pixels_per_point([1., 1.5, 2.][index]);
+                let mut output = ctx.run_ui(
+                    egui::RawInput {
+                        focused: true,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let r = ui
+                            .push_id(expanded, |ui| app.prompt_field(ui, "Ask", false))
+                            .inner;
+                        assert_eq!(r.id, id);
+                        use egui::text::{CCursor, CCursorRange};
+                        let selection = CCursorRange::two(CCursor::new(1), CCursor::new(3));
+                        let mut editor = TextEdit::load_state(&ctx, id).unwrap();
+                        if index == 0 {
+                            r.request_focus();
+                            editor.cursor.set_char_range(Some(selection));
+                            TextEdit::store_state(&ctx, id, editor);
+                        } else {
+                            assert!(r.has_focus());
+                            let range = editor.cursor.char_range().unwrap();
+                            assert_eq!(
+                                range.as_sorted_char_range(),
+                                selection.as_sorted_char_range()
+                            );
+                        }
+                        assert_eq!(
+                            disclosure_progress(&ctx, expanded, 0.),
+                            if expanded { 1. } else { 0. }
+                        );
+                        BarApp::show_status(ui, RichText::new("长提示".repeat(120)));
+                    },
+                );
+                output.textures_delta.clear();
+                assert_eq!(app.state.prompt_draft, "未发送 ".repeat(120));
+            }
+        }
     }
 
     #[test]
