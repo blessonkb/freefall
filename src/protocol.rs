@@ -1131,7 +1131,7 @@ impl Trace {
     }
 }
 
-fn memory_directory() -> Result<std::path::PathBuf> {
+pub(crate) fn memory_directory() -> Result<std::path::PathBuf> {
     Ok(crate::config::default_state_dir()
         .context("No user state directory")?
         .join("task-memory"))

@@ -388,6 +388,90 @@ struct Parts {
     data: Vec<u8>,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct Listing {
+    pub fingerprint: [u8; 32],
+    pub pending: bool,
+    pub rows: Vec<(&'static str, String)>,
+}
+
+fn caption(row: &Value) -> String {
+    ["title", "text", "summary"]
+        .into_iter()
+        .find_map(|k| row[k].as_str().filter(|s| !s.trim().is_empty()))
+        .unwrap_or("No plain text preview")
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(256)
+        .collect()
+}
+
+fn listing_for(dir: &Path, key: &str, delete: Option<([u8; 32], usize)>) -> Result<Listing> {
+    let (_lock, path) = Store::lock_path(dir, key)?;
+    let mut archive = Store::read(&path)?;
+    // Bind the selected row to the exact archive and namespace shown to the user.
+    // A reconnect, expiration or profile edit invalidates the confirmation.
+    let fingerprint = |a: &Archive| -> Result<[u8; 32]> {
+        Ok(Sha256::new()
+            .chain_update(key)
+            .chain_update(serde_json::to_vec(a)?)
+            .finalize()
+            .into())
+    };
+    let pending = archive.has_pending_task();
+    if let Some((expected, index)) = delete {
+        ensure!(
+            !pending && fingerprint(&archive)? == expected,
+            "History changed"
+        );
+        let tasks = archive.tasks.len();
+        if index < tasks {
+            let id = *archive.tasks.keys().nth(index).context("Missing task")?;
+            archive.tasks.remove(&id);
+            let linked = |v: &Value| {
+                ["owner_task_id", "task_id"]
+                    .iter()
+                    .any(|k| v[*k].as_u64() == Some(id))
+            };
+            archive.files.retain(|_, file| !linked(file));
+            archive.items.retain(|_, item| !linked(item));
+        } else {
+            let id = archive
+                .items
+                .keys()
+                .nth(index - tasks)
+                .context("Missing item")?
+                .clone();
+            archive.items.remove(&id);
+        }
+        // The next connection starts a fresh stream for completed tasks. Don't
+        // invent a server commit or move its revision / task counter backwards.
+        archive.snapshot()?;
+        Store::save(&path, &archive)?;
+    }
+    Ok(Listing {
+        fingerprint: fingerprint(&archive)?,
+        pending,
+        rows: archive
+            .tasks
+            .values()
+            .map(|t| ("Task", caption(t)))
+            .chain(archive.items.values().map(|v| ("Item", caption(v))))
+            .collect(),
+    })
+}
+
+pub(crate) async fn browse(
+    accounts: crate::auth::Accounts,
+    sandbox: bool,
+    delete: Option<([u8; 32], usize)>,
+) -> Result<Listing> {
+    let creds = crate::auth::resolve_for(&accounts).await?;
+    let key = creds.task_memory_key(sandbox)?;
+    let dir = crate::protocol::memory_directory()?;
+    tokio::task::spawn_blocking(move || listing_for(&dir, &key, delete)).await?
+}
+
 // Closing the parent descriptor alone may leave a Unix open-file-description
 // lock held by a background child between fork and exec. Explicitly unlock
 // at the end of the transaction/session, as we do for the account store.
@@ -433,9 +517,8 @@ impl Store {
         Ok((lock, path))
     }
 
-    fn open(dir: &Path, key: &str) -> Result<Self> {
-        let (lock, path) = Self::lock_path(dir, key)?;
-        let mut archive = match read_private_archive(&path)? {
+    fn read(path: &Path) -> Result<Archive> {
+        let mut archive = match read_private_archive(path)? {
             Some(bytes) => {
                 let data: Archive = serde_json::from_slice(&bytes)
                     .map_err(|_| anyhow::anyhow!("Invalid archive, refusing to overwrite"))?;
@@ -454,7 +537,7 @@ impl Store {
                     "Inconsistent archive"
                 );
                 if now()?.saturating_sub(data.created) >= LIFETIME {
-                    fs::remove_file(&path)?;
+                    fs::remove_file(path)?;
                     Archive::fresh()?
                 } else {
                     data
@@ -464,6 +547,31 @@ impl Store {
         };
         let opened = now()?;
         archive.items.retain(|_, v| !expired(v, opened));
+        Ok(archive)
+    }
+
+    fn save(path: &Path, next: &Archive) -> Result<()> {
+        let bytes = serde_json::to_vec(next)?;
+        ensure!(bytes.len() <= MAX_STORE, "Local task memory exceeds 32 MiB");
+        let dir = path.parent().context("No archive directory")?;
+        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            tmp.as_file()
+                .set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        tmp.write_all(&bytes)?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(path).map_err(|e| e.error)?;
+        #[cfg(unix)]
+        File::open(dir)?.sync_all()?;
+        Ok(())
+    }
+
+    fn open(dir: &Path, key: &str) -> Result<Self> {
+        let (lock, path) = Self::lock_path(dir, key)?;
+        let mut archive = Self::read(&path)?;
         // Keep the archive revision and records even if this is a new stream.
         // Do not persist a speculative ID until the first committed update.
         if archive.revision > 0 && !archive.has_pending_task() {
@@ -551,21 +659,7 @@ impl Store {
                 next.recent.pop_front();
             }
             next.snapshot()?;
-            let bytes = serde_json::to_vec(&next)?;
-            ensure!(bytes.len() <= MAX_STORE, "Local task memory exceeds 32 MiB");
-            let dir = self.path.parent().context("No archive directory")?;
-            let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                tmp.as_file()
-                    .set_permissions(fs::Permissions::from_mode(0o600))?;
-            }
-            tmp.write_all(&bytes)?;
-            tmp.as_file().sync_all()?;
-            tmp.persist(&self.path).map_err(|e| e.error)?;
-            #[cfg(unix)]
-            File::open(dir)?.sync_all()?;
+            Self::save(&self.path, &next)?;
             self.archive = next;
             self.archive.revision
         };
@@ -842,6 +936,56 @@ mod tests {
         assert!(link.receive(request(0, 0)).await?.is_empty());
         assert!(unpack(&link.flush_initial_page().await?, 0, 0)?.is_empty());
         assert!(link.flush_initial_page().await?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn local_deletion_rechecks_identity_and_preserves_other_records_on_reconnect() -> Result<()> {
+        let (_root, dir) = store_dir()?;
+        for key in ["a", "b"] {
+            let mut store = Store::open(&dir, key)?;
+            let mut event = first();
+            event["update"]["upsert_tasks"][0]["state"] = json!("done");
+            event["update"]["upsert_items"][0]["task_id"] = json!(7);
+            store.handle(&event)?;
+            assert!(listing_for(&dir, key, None).is_err());
+        }
+        let before = listing_for(&dir, "a", None)?;
+        assert_eq!(before.rows[0].1, "test");
+        assert_eq!(before.rows[1].1, "No plain text preview");
+        let remove = Some((before.fingerprint, 0));
+        assert!(listing_for(&dir, "b", remove).is_err());
+        let now = listing_for(&dir, "a", remove)?;
+        assert_eq!(now.rows, [("Item", "visible".to_owned())]);
+        assert!(listing_for(&dir, "a", remove).is_err());
+        {
+            let mut store = Store::open(&dir, "a")?;
+            let mut offer = json!({});
+            store.extend_offer(&mut offer)?;
+            assert_eq!(offer["history"]["resume"], false);
+            assert_eq!(offer["state_snapshot"]["tasks"], json!([]));
+            assert_eq!(offer["state_snapshot"]["files"], json!([]));
+            assert_eq!(offer["state_snapshot"]["revision"], 1);
+            let page = unpack(&store.handle(&request(1, 0))?, 1, 0)?;
+            assert_eq!(page.len(), 1);
+            assert_eq!(page[0]["text"], "visible");
+        }
+        assert!(
+            listing_for(&dir, "a", Some((now.fingerprint, 0)))?
+                .rows
+                .is_empty()
+        );
+        assert_eq!(listing_for(&dir, "b", None)?.rows.len(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn pending_history_is_read_only() -> Result<()> {
+        let (_root, dir) = store_dir()?;
+        Store::open(&dir, "a")?.handle(&first())?;
+        let view = listing_for(&dir, "a", None)?;
+        assert!(view.pending);
+        assert!(listing_for(&dir, "a", Some((view.fingerprint, 0))).is_err());
         Ok(())
     }
 

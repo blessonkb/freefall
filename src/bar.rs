@@ -52,6 +52,7 @@ use crate::{
 };
 
 mod accounts;
+mod history;
 mod planner;
 #[cfg(any(windows, test))]
 mod windows_drag;
@@ -570,6 +571,7 @@ impl DiagnosticsState {
 #[derive(Clone, Debug, PartialEq)]
 pub enum BarAction {
     BarInput,
+    BrowseMemory(uuid::Uuid, Option<([u8; 32], usize)>),
     Connect {
         prompt: Option<String>,
         mic: bool,
@@ -1303,6 +1305,7 @@ impl TrayCommandEffect {
 
 #[derive(Clone, Debug)]
 enum BarEvent {
+    Memory(uuid::Uuid, Option<crate::task_memory::Listing>),
     Session(SessionEvent),
     WakeStatus {
         listening: bool,
@@ -1366,6 +1369,7 @@ pub struct BarState {
     pub connection: ConnectionState,
     pub auth_status: AuthStatus,
     account_editor: accounts::Editor,
+    history: history::Browser,
     pub sign_in: SignInUiState,
     pub bar_visible: bool,
     pub close_to_tray: bool,
@@ -1432,6 +1436,7 @@ impl BarState {
             connection: ConnectionState::Disconnected,
             auth_status: AuthStatus::Unknown,
             account_editor: accounts::Editor::default(),
+            history: history::Browser::default(),
             sign_in: SignInUiState::Idle,
             bar_visible: true,
             close_to_tray,
@@ -2433,7 +2438,17 @@ impl BarState {
     }
 
     fn apply_bar_event(&mut self, event: BarEvent) -> Option<TrayCommandEffect> {
+        if matches!(
+            &event,
+            BarEvent::AccountsChanged(_)
+                | BarEvent::SignInSucceeded(_)
+                | BarEvent::Session(SessionEvent::State(_))
+        ) || matches!(&event, BarEvent::AuthStatus(status) if status != &self.auth_status)
+        {
+            self.history = history::Browser::default();
+        }
         match event {
+            BarEvent::Memory(id, result) => self.history.finish(id, result),
             BarEvent::Session(ev) => self.apply_event(ev),
             BarEvent::WakeStatus { listening, text } => {
                 self.wake_ready = listening;
@@ -3245,6 +3260,20 @@ fn spawn_driver(
                                 && let Some(w) = &wake
                             {
                                 w.set_phase(WakePhase::Standby);
+                            }
+                        }
+                        BarAction::BrowseMemory(id,delete) => {
+                            let accounts = base_opts.accounts.clone();
+                            let sandbox = base_opts.mode == Mode::Sandbox;
+                            let events = events.clone();
+                            let repaint = repaint.clone();
+                            if active.is_some() || active_sign_in.is_some() {
+                                emit(&events,&repaint,BarEvent::Memory(id,None));
+                            } else {
+                                tokio::spawn(async move {
+                                    let listing = crate::task_memory::browse(accounts,sandbox,delete).await.ok();
+                                    emit(&events,&repaint,BarEvent::Memory(id,listing));
+                                });
                             }
                         }
                         BarAction::BarInput => {
@@ -4315,6 +4344,7 @@ impl BarApp {
     fn set_pane(&mut self, ctx: &egui::Context, pane: Option<BarPane>) {
         if self.state.pane != pane {
             self.flush_settings(ctx);
+            self.state.history = history::Browser::default();
             self.state.pane = pane;
         }
         ctx.request_repaint();
@@ -5357,6 +5387,16 @@ impl BarApp {
         let mut inject_clicked = false;
         let mut promote_clicked = false;
         let mut save_task_memory = None;
+        if !self.state.base_opts.mode.is_mobile()
+            && !self.state.is_active()
+            && !self.state.sign_in.is_in_progress()
+        {
+            if self.history_ui(ui) {
+                return;
+            }
+        } else {
+            self.state.history = history::Browser::default();
+        }
 
         Frame::new()
             .fill(p.log_bg)
