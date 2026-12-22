@@ -54,6 +54,8 @@ use crate::{
 mod accounts;
 mod planner;
 #[cfg(any(windows, test))]
+mod windows_corners;
+#[cfg(any(windows, test))]
 mod windows_drag;
 #[cfg(target_os = "linux")]
 mod x11;
@@ -3977,6 +3979,8 @@ struct BarApp {
     last_bar_input: Option<Instant>,
     #[cfg(windows)]
     windows_drag: windows_drag::WindowsDragController,
+    #[cfg(windows)]
+    windows_region: windows_corners::BarRegion,
 }
 
 impl BarApp {
@@ -4035,6 +4039,8 @@ impl BarApp {
             last_bar_input: None,
             #[cfg(windows)]
             windows_drag: windows_drag::WindowsDragController::default(),
+            #[cfg(windows)]
+            windows_region: windows_corners::BarRegion::default(),
         }
     }
 
@@ -8386,6 +8392,11 @@ fn configure_visuals(ctx: &egui::Context, p: &Palette) {
 
 impl eframe::App for BarApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        // Blend the antialiased edge inside the region against the panel stroke.
+        #[cfg(windows)]
+        if self.windows_region.is_applied() {
+            return self.palette.border.to_normalized_gamma_f32();
+        }
         [0.0; 4]
     }
 
@@ -8505,15 +8516,13 @@ impl eframe::App for BarApp {
         }
 
         let expanded = self.state.expanded;
-        // The window is transparent; the rounded panel is the only visible surface.
+        let radius = if expanded { PANEL_RADIUS } else { PILL_RADIUS };
+        #[cfg(windows)]
+        self.windows_region.sync(_frame, &ctx, radius);
         let panel_frame = Frame::new()
             .fill(p.panel)
             .stroke(Stroke::new(1.0, p.border))
-            .corner_radius(CornerRadius::same(if expanded {
-                PANEL_RADIUS
-            } else {
-                PILL_RADIUS
-            }))
+            .corner_radius(CornerRadius::same(radius))
             .inner_margin(if expanded {
                 Margin::symmetric(14, 12)
             } else {
