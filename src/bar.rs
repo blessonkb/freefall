@@ -587,6 +587,7 @@ pub enum BarAction {
         command_id: String,
         approved: bool,
     },
+    PauseActions(bool),
     SetMic(bool),
     SetOverlayVisible(bool),
     Disconnect,
@@ -1385,6 +1386,7 @@ pub struct BarState {
     #[cfg(target_os = "linux")]
     outputs: Vec<crate::backend::x11::Output>,
     pub windows_monitors: Vec<WindowsMonitorInfo>,
+    actions_paused: bool,
     pub status_line: String,
     pub status_tone: Tone,
     pub pane: Option<BarPane>,
@@ -1451,6 +1453,7 @@ impl BarState {
             #[cfg(target_os = "linux")]
             outputs: Vec::new(),
             windows_monitors: Vec::new(),
+            actions_paused: false,
             status_line,
             status_tone: Tone::Info,
             pane: None,
@@ -1941,6 +1944,7 @@ impl BarState {
     fn on_session_disconnected(&mut self, was_active: bool) {
         self.live_planner = None;
         self.planner_status = None;
+        self.actions_paused = false;
         self.applied_session_context = None;
         if was_active && self.clear_context_on_disconnect && !self.session_context.is_empty() {
             self.session_context.clear();
@@ -2283,6 +2287,9 @@ impl BarState {
                         0.0
                     };
                 }
+            }
+            SessionEvent::ActionsPaused(paused) => {
+                self.actions_paused = paused && self.connection == ConnectionState::Connected;
             }
             SessionEvent::Cleared => {
                 self.push_log(LogKind::Status, "Overlay cleared");
@@ -3306,6 +3313,11 @@ fn spawn_driver(
                                     .is_err()
                             {
                                 emit_session(&events, &repaint, SessionEvent::ConfirmPrompt(None));
+                            }
+                        }
+                        BarAction::PauseActions(paused) => {
+                            if let Some(session) = &active {
+                                let _ = session.control.send(ControlCommand::PauseActions(paused)).await;
                             }
                         }
                         BarAction::SetMic(enabled) => {
@@ -4427,6 +4439,28 @@ impl BarApp {
         }
     }
 
+    fn pause_controls(&mut self, ui: &mut egui::Ui, expanded: bool) {
+        if self.state.connection != ConnectionState::Connected
+            || self.state.base_opts.mode != Mode::Windows
+            || (!expanded && !self.state.actions_paused)
+        {
+            return;
+        }
+        let paused = self.state.actions_paused;
+        ui.horizontal_wrapped(|ui| {
+            let label = if paused { "Resume actions" } else { "Pause actions" };
+            if ui.button(label)
+                .on_hover_text("Finish the current action and skip new commands until resumed. Stop disconnects the session.")
+                .clicked() {
+                self.dispatch(BarAction::PauseActions(!paused));
+            }
+            if paused {
+                ui.label(RichText::new("Actions paused").color(self.palette.amber));
+            }
+            ui.label("Sharing stays on. Usage may continue.");
+        });
+    }
+
     fn collapsed_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, now: Instant) {
         let p = self.palette;
         ui.horizontal(|ui| {
@@ -4494,6 +4528,7 @@ impl BarApp {
             ui.add(egui::Label::new(status).truncate());
         }
         self.planner_controls(ui);
+        self.pause_controls(ui, false);
         if self.state.sign_in.is_visible() {
             self.sign_in_panel_ui(ui, ctx, now);
         }
@@ -5076,6 +5111,7 @@ impl BarApp {
         if self.state.compositor == Compositor::X11 {
             self.display_row(ui);
         }
+        self.pause_controls(ui, true);
         if self.state.pane != Some(BarPane::Planner) {
             self.planner_controls(ui);
         }
@@ -9187,6 +9223,22 @@ mod tests {
         assert_eq!(action, Some(BarAction::EmergencyStop));
         assert_eq!(state.connection, ConnectionState::Disconnected);
         assert!(state.status_line.contains("Emergency stop"));
+    }
+
+    #[test]
+    fn pause_is_scoped_to_the_current_connection() {
+        let mut state = BarState::new(Options::parse_from(["freefall", "--bar"]));
+        state.apply_event(SessionEvent::State(ConnectionState::Connected));
+        state.apply_event(SessionEvent::ActionsPaused(true));
+        assert!(state.actions_paused);
+        assert_eq!(state.connection, ConnectionState::Connected);
+        assert_eq!(
+            state.trigger_emergency_stop("Stop"),
+            BarAction::EmergencyStop
+        );
+        assert!(!state.actions_paused);
+        state.apply_event(SessionEvent::ActionsPaused(true));
+        assert!(!state.actions_paused);
     }
 
     #[test]
