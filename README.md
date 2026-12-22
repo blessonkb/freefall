@@ -224,6 +224,7 @@ freefall.exe --mode windows --bar
 - **In-bar Sign-in:** If no account is signed in yet, the bar offers a **Sign in** button directly (browser PKCE OAuth with automatic device-code fallback) without needing a terminal or the `codex` CLI.
 - **Hyprland window rule:** Because the window is transparent around a rounded panel, add a rule for class `freefall-bar` (`float`, `decorate = false`, `no_shadow`, `no_blur`) so the compositor does not draw a frame around it.
 - **System audio** (Linux and Windows, off by default) shares playback from the default output; stop the session before changing it.
+- On Windows, rest the pointer over a drawing for a moment and click the **×** next to the pointer to remove just that stroke, shape or reply card. Only the close button receives clicks. Older ink flattened into the background to bound memory can still be removed with **Clear overlay**.
 - **Wake** toggles offline hands-free voice triggering (`“hey freefall”` / `“stop freefall”`).
 - Press `Esc` twice while the bar is focused to immediately stop the session, release any held input, and clear the overlay.
 - On X11 the bar starts unpinned. **Settings → General → Keep on top** lasts until exit and appears on window managers advertising `_NET_WM_STATE_ABOVE`. While disconnected, **Save bar defaults** copies the current monitors, Mic, Wake, and Overlay into `config.toml`. Saving Wake on starts the listener on the next launch. Explicit launch flags still take priority.

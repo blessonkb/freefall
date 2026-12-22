@@ -18,6 +18,8 @@ use tiny_skia::{
 };
 
 mod card;
+#[cfg(any(windows, test))]
+pub(crate) mod dismiss;
 use card::{Card, intersects};
 
 type Point = (f64, f64);

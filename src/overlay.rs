@@ -1389,6 +1389,9 @@ mod win_surface {
 }
 
 #[cfg(windows)]
+mod dismiss;
+
+#[cfg(windows)]
 mod windows_overlay {
     use std::{
         mem::{size_of, zeroed},
@@ -1565,6 +1568,8 @@ mod windows_overlay {
 
     pub struct WinOverlay {
         hwnd: HWND,
+        button: super::dismiss::CloseButton,
+        revision: u64,
         device_name: Option<String>,
         offset: (i32, i32),
         dimensions: (u32, u32),
@@ -1650,6 +1655,8 @@ mod windows_overlay {
             let surface = LayeredSurface::new((width, height))?;
             let mut overlay = Self {
                 hwnd,
+                button: super::dismiss::CloseButton::new(hwnd),
+                revision: 0,
                 device_name: target.device_name,
                 offset: (x, y),
                 dimensions: (width, height),
@@ -1666,6 +1673,7 @@ mod windows_overlay {
         }
 
         fn handle_display_change(&mut self) {
+            self.button.clear();
             let available: Vec<_> = match crate::backend::capture::Monitor::list_windows_sync() {
                 Ok(list) => list
                     .into_iter()
@@ -1752,6 +1760,7 @@ mod windows_overlay {
             if self.visible == visible {
                 return Ok(());
             }
+            self.button.clear();
             self.visible = visible;
             if !self.display_available {
                 unsafe {
@@ -1867,11 +1876,13 @@ mod windows_overlay {
             Ok(())
         }
 
-        pub fn run(
+        pub(crate) fn run(
             mut self,
             runtime: &Handle,
             mut requests: mpsc::Receiver<Request>,
+            parent: mpsc::WeakSender<Request>,
         ) -> Result<()> {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{SetTimer, WM_TIMER};
             let (tx, rx) = std_mpsc::channel::<Request>();
             let hwnd_addr = self.hwnd as usize;
             runtime.spawn(async move {
@@ -1889,11 +1900,26 @@ mod windows_overlay {
             });
 
             unsafe {
+                // Window-owned timers are cleaned up by DestroyWindow.
+                SetTimer(self.hwnd, 1, 80, None);
                 let mut msg: MSG = zeroed();
                 loop {
                     let status = GetMessageW(&mut msg, ptr::null_mut(), 0, 0);
                     if status <= 0 {
                         break;
+                    }
+                    if msg.hwnd == self.hwnd && msg.message == WM_TIMER {
+                        if self.visible && self.display_available && !self.ink.is_empty() {
+                            self.button
+                                .poll(&self.ink, self.view, self.offset, self.dimensions);
+                        }
+                        continue;
+                    }
+                    if let Some(target) = self.button.click(&msg) {
+                        if let Some(parent) = parent.upgrade() {
+                            let _ = parent.try_send(Request::Dismiss(self.revision, target));
+                        }
+                        continue;
                     }
                     if msg.message == WM_FREEFALL_DISPLAY_CHANGE {
                         let mut extra: MSG = zeroed();
@@ -1910,7 +1936,22 @@ mod windows_overlay {
                     }
                     if msg.message == WM_FREEFALL_REQUEST {
                         while let Ok(request) = rx.try_recv() {
+                            if matches!(request, Request::Apply(..) | Request::Reset(_)) {
+                                self.button.clear();
+                                self.revision = self.revision.wrapping_add(1);
+                            }
                             match request {
+                                Request::Dismiss(revision, target) => {
+                                    if revision == self.revision && self.ink.dismiss(target) {
+                                        self.button.clear();
+                                        self.revision = self.revision.wrapping_add(1);
+                                        if let Err(e) = self.redraw_ink() {
+                                            eprintln!(
+                                                "[OVERLAY] Could not redraw after dismissal: {e:#}"
+                                            );
+                                        }
+                                    }
+                                }
                                 Request::Apply(cmd, reply) => {
                                     let result = self.ink.apply(&cmd).and_then(|cleared| {
                                         self.redraw_ink()
