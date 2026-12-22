@@ -1100,6 +1100,93 @@ impl Linux {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
+    async fn hyprland_text(&mut self, text: &str) -> Result<()> {
+        // wtype assigns temporary codes starting at KEY_1. XWayland can read
+        // "Yes" as "123", and Chromium can treat codes 14/15 as Backspace/Tab.
+        // Use the persistent worker's US keymap for printable ASCII instead.
+        let active = || async {
+            let raw = run("hyprctl", &["activewindow", "-j"]).await?;
+            Ok::<Value, anyhow::Error>(serde_json::from_str(&raw)?)
+        };
+        let window = active().await?;
+        let check_focus = || async {
+            ensure!(
+                active().await?["address"] == window["address"],
+                "Hyprland keyboard focus changed"
+            );
+            Ok::<(), anyhow::Error>(())
+        };
+        ensure!(
+            self.modifiers.is_empty() && self.held_keys.is_empty(),
+            "Release held keys before typing text"
+        );
+        let printable = text.bytes().all(|b| matches!(b, b' '..=b'~'));
+        if printable && self.use_virtual_input().await {
+            sleep(Duration::from_millis(45)).await;
+            for i in 0..text.len() {
+                if i % 40 == 0 {
+                    check_focus().await?;
+                }
+                let (code, shifted) =
+                    keys::key(&text[i..=i]).context("Unsupported printable key")?;
+                self.send_device_input(json!({"op":"press","code":code,"mods":u32::from(shifted)}))
+                    .await?;
+            }
+            return Ok(());
+        }
+        if window["xwayland"] == true {
+            // Prefer the existing X11 backend for Unicode. Verify that the X
+            // server is targeting the same client before sending any text.
+            let pid = window["pid"]
+                .as_u64()
+                .context("Missing XWayland window PID")?;
+            let mut chars = text.chars().peekable();
+            while chars.peek().is_some() {
+                let owned: String = chars.by_ref().take(40).collect();
+                check_focus().await?;
+                self.enigo_input(X11Action::Keyboard, move |enigo| {
+                    use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _};
+                    let (conn, _) = x11rb::connect(None)?;
+                    let focus = conn.get_input_focus()?.reply()?.focus;
+                    let atom = conn.intern_atom(true, b"_NET_WM_PID")?.reply()?.atom;
+                    let prop = conn
+                        .get_property(false, focus, atom, AtomEnum::CARDINAL, 0, 1)?
+                        .reply()?;
+                    let owner = prop.value32().and_then(|mut values| values.next());
+                    ensure!(
+                        owner.map(u64::from) == Some(pid),
+                        "XWayland keyboard focus mismatch"
+                    );
+                    enigo
+                        .text(&owned)
+                        .map_err(|e| anyhow!("XWayland text input failed: {e}"))
+                })
+                .await?;
+            }
+            return Ok(());
+        }
+        if executable("wtype").is_some() {
+            // Limit each temporary keymap to codes 2..=13. Split on Unicode
+            // scalar boundaries, even when a character spans several bytes.
+            let mut rest = text;
+            while !rest.is_empty() {
+                check_focus().await?;
+                let end = rest.char_indices().nth(12).map_or(rest.len(), |(i, _)| i);
+                let (part, tail) = rest.split_at(end);
+                run("wtype", &["-s", "45", "--", part]).await?;
+                rest = tail;
+            }
+            return Ok(());
+        }
+        ensure!(
+            printable && executable("ydotool").is_some(),
+            "Hyprland needs freefall-wayland or ydotoold for ASCII text and wtype for native Wayland Unicode text"
+        );
+        check_focus().await?;
+        self.ydotool_type(text).await
+    }
+
     async fn type_part(&mut self, text: &str) -> Result<()> {
         if self.portal_scoped() {
             return self.portal_keyboard()?.type_text(text).await;
@@ -1128,6 +1215,10 @@ impl Linux {
                 return self.ydotool_type(text).await;
             }
             return Err(Self::generic_wayland_unavailable_error());
+        }
+        #[cfg(target_os = "linux")]
+        if self.hyprland() {
+            return self.hyprland_text(text).await;
         }
         if self.requires_virtual_input() || executable("wtype").is_some() {
             run("wtype", &["-s", "45", "--", text]).await?;
