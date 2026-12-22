@@ -55,6 +55,8 @@ mod accounts;
 mod planner;
 #[cfg(any(windows, test))]
 mod windows_drag;
+#[cfg(any(windows, test))]
+mod windows_shortcuts;
 #[cfg(target_os = "linux")]
 mod x11;
 
@@ -776,6 +778,8 @@ pub struct SettingsEditor {
     pub tab: SettingsTab,
     pub bar_theme: BarTheme,
     pub close_to_tray: bool,
+    windows_show_hotkey: Option<String>,
+    windows_stop_hotkey: Option<String>,
     pub auto_update: bool,
     pub reasoning_effort: String,
     pub fps: f64,
@@ -836,6 +840,8 @@ impl SettingsEditor {
             base_config: cfg.clone(),
             bar_theme: cfg.bar_theme.unwrap_or_default(),
             close_to_tray: cfg.close_to_tray.unwrap_or(false),
+            windows_show_hotkey: cfg.windows_show_hotkey.clone(),
+            windows_stop_hotkey: cfg.windows_stop_hotkey.clone(),
             auto_update: cfg
                 .auto_update
                 .unwrap_or(crate::config::DEFAULT_AUTO_UPDATE),
@@ -948,6 +954,8 @@ impl SettingsEditor {
         };
         let cfg = ConfigFile {
             bar_theme: merge_setting(base.bar_theme, self.bar_theme, BarTheme::default()),
+            windows_show_hotkey: self.windows_show_hotkey.clone(),
+            windows_stop_hotkey: self.windows_stop_hotkey.clone(),
             close_to_tray: merge_setting(base.close_to_tray, self.close_to_tray, false),
             auto_update: merge_setting(
                 base.auto_update,
@@ -1327,6 +1335,10 @@ enum BarEvent {
     SignInCancelled,
     /// Another `freefall --bar` launch asked this instance to show and focus its window.
     Activate,
+    #[cfg(any(windows, test))]
+    Hotkey(i32, isize),
+    #[cfg(any(windows, test))]
+    StopShortcut,
     /// Action triggered from the desktop system tray icon or menu.
     Tray(TrayCommand),
     UpdateCheckResult {
@@ -1401,6 +1413,8 @@ pub struct BarState {
     pub logs: VecDeque<LogEntry>,
     pub log_copy_feedback: Option<(LogCopyFeedback, Instant)>,
     pub double_escape: DoubleEscape,
+    #[cfg(any(windows, test))]
+    shortcuts: windows_shortcuts::Bindings,
 }
 
 impl BarState {
@@ -1467,6 +1481,8 @@ impl BarState {
             logs: VecDeque::new(),
             log_copy_feedback: None,
             double_escape: DoubleEscape::new(),
+            #[cfg(any(windows, test))]
+            shortcuts: windows_shortcuts::Bindings::default(),
         }
     }
 
@@ -2581,6 +2597,18 @@ impl BarState {
                     self.status_line = "Sign-in canceled".into();
                     self.status_tone = Tone::Info;
                 }
+            }
+            #[cfg(any(windows, test))]
+            BarEvent::Hotkey(id, param) => {
+                let event = self.shortcuts.action(id, param)?;
+                return self.apply_bar_event(event);
+            }
+            #[cfg(any(windows, test))]
+            BarEvent::StopShortcut => {
+                return Some(TrayCommandEffect {
+                    action: Some(self.trigger_emergency_stop("Session stopped by global shortcut")),
+                    ..TrayCommandEffect::none()
+                });
             }
             BarEvent::Activate => return Some(self.handle_activate()),
             BarEvent::Tray(cmd) => return Some(self.handle_tray_command(cmd)),
@@ -6249,6 +6277,10 @@ impl BarApp {
             });
         }
 
+        #[cfg(any(windows, test))]
+        if (cfg!(windows) || is_windows_mode) && self.state.shortcuts.editor(ui, p, s) {
+            *save_immediate = true;
+        }
         if cfg!(windows) || is_windows_mode {
             ui.horizontal_wrapped(|ui| {
                 row_label(ui, p, "Windows monitors");
@@ -8396,6 +8428,17 @@ impl eframe::App for BarApp {
                 *slot = Some(ctx.clone());
             }
         }
+        #[cfg(windows)]
+        if self
+            .state
+            .shortcuts
+            .sync(&self.state.base_opts.loaded_config)
+        {
+            let message = "Global shortcut unavailable. Check Settings → General.";
+            self.state.status_tone = Tone::Warning;
+            self.state.status_line = message.into();
+            self.state.push_log(LogKind::Error, message);
+        }
         self.drain_events(ctx);
 
         if self.state.base_opts.idle_timeout.is_some()
@@ -8638,6 +8681,8 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
     );
 
     let relaunch_after_exit: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
+    #[cfg(windows)]
+    let hotkeys = windows_shortcuts::on_message(event_tx.clone(), repaint.clone());
     let driver = spawn_driver(
         &runtime,
         opts.clone(),
@@ -8678,6 +8723,8 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
         viewport = viewport.with_position(pos);
     }
     let native_options = eframe::NativeOptions {
+        #[cfg(windows)]
+        event_loop_builder: Some(hotkeys),
         viewport,
         ..Default::default()
     };

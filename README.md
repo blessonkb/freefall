@@ -226,6 +226,7 @@ freefall.exe --mode windows --bar
 - **System audio** (Linux and Windows, off by default) shares playback from the default output; stop the session before changing it.
 - **Wake** toggles offline hands-free voice triggering (`“hey freefall”` / `“stop freefall”`).
 - Press `Esc` twice while the bar is focused to immediately stop the session, release any held input, and clear the overlay.
+- On Windows, **Settings → General → Global shortcuts** can bring the bar to the front or stop a session while another app has focus. Both shortcuts default to **Off**. Choose Ctrl+Alt or Ctrl+Shift with a letter or digit. For example, set `windows_show_hotkey = "Ctrl+Alt+F"` and `windows_stop_hotkey = "Ctrl+Alt+S"` in `config.toml`. If a combination is unavailable, pick another one. Stop never starts a session.
 - On X11 the bar starts unpinned. **Settings → General → Keep on top** lasts until exit and appears on window managers advertising `_NET_WM_STATE_ABOVE`. While disconnected, **Save bar defaults** copies the current monitors, Mic, Wake, and Overlay into `config.toml`. Saving Wake on starts the listener on the next launch. Explicit launch flags still take priority.
 - Pass `--bar-theme dark` for dark mode (or switch live in **Settings**).
 

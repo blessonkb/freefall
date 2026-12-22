@@ -207,6 +207,10 @@ pub struct ConfigFile {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub close_to_tray: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub windows_show_hotkey: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub windows_stop_hotkey: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_update: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mic: Option<bool>,
@@ -612,6 +616,8 @@ mod tests {
         let mut cfg = ConfigFile {
             bar_theme: Some(BarTheme::Dark),
             close_to_tray: Some(true),
+            windows_show_hotkey: Some("Ctrl+Alt+F".into()),
+            windows_stop_hotkey: Some("Ctrl+Alt+S".into()),
             auto_update: Some(false),
             mic: Some(true),
             mic_device: Some("alsa_input.usb-Blue_Yeti-00.mono-fallback".into()),
