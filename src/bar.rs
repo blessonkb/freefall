@@ -8390,6 +8390,10 @@ fn configure_visuals(ctx: &egui::Context, p: &Palette) {
     });
 }
 
+fn panel_radius(expanded: bool) -> u8 {
+    if expanded { PANEL_RADIUS } else { PILL_RADIUS }
+}
+
 impl eframe::App for BarApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         // Blend the antialiased edge inside the region against the panel stroke.
@@ -8516,7 +8520,7 @@ impl eframe::App for BarApp {
         }
 
         let expanded = self.state.expanded;
-        let radius = if expanded { PANEL_RADIUS } else { PILL_RADIUS };
+        let radius = panel_radius(expanded);
         #[cfg(windows)]
         self.windows_region.sync(_frame, &ctx, radius);
         let panel_frame = Frame::new()
@@ -8726,7 +8730,8 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
                 mark,
                 egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear)),
             );
-            Ok(Box::new(BarApp::new(
+            #[cfg_attr(not(windows), allow(unused_mut))]
+            let mut app = BarApp::new(
                 opts,
                 wordmark_light,
                 wordmark_dark,
@@ -8737,7 +8742,16 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
                 state_path,
                 initial_position,
                 tray,
-            )))
+            );
+            #[cfg(windows)]
+            if let Some(window) = cc.winit_window() {
+                app.windows_region.sync_initial(
+                    window,
+                    cc.egui_ctx.pixels_per_point(),
+                    panel_radius(app.state.expanded),
+                );
+            }
+            Ok(Box::new(app))
         }),
     );
 
