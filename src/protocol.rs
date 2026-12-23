@@ -1158,6 +1158,17 @@ fn memory_directory() -> Result<std::path::PathBuf> {
         .join("task-memory"))
 }
 
+pub(crate) async fn browse_task_memory(
+    accounts: auth::Accounts,
+    sandbox: bool,
+    delete: Option<crate::task_memory::Deletion>,
+) -> Result<crate::task_memory::Listing> {
+    let creds = auth::resolve_for(&accounts).await?;
+    let key = creds.task_memory_key(sandbox)?;
+    let dir = memory_directory()?;
+    tokio::task::spawn_blocking(move || crate::task_memory::listing_for(&dir, &key, delete)).await?
+}
+
 pub async fn reset_task_memory(opts: &Options) -> Result<bool> {
     let creds = auth::resolve_for(&opts.accounts).await?;
     crate::task_memory::reset(

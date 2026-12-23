@@ -462,6 +462,8 @@ When enabled, Freefall saves task records locally and sends the snapshot and req
 > [!WARNING]
 > Requests and task titles can be stored in plain text. Keep the archive private. It lives under `$XDG_STATE_HOME/freefall/task-memory` (default `~/.local/state/freefall/task-memory`) or `%LOCALAPPDATA%\freefall\task-memory` on Windows. On load, Freefall filters expired items and deletes archives at least 30 days old.
 
+While disconnected, open **Context → Local history** to search the first 256 characters of each plain text preview in the selected account’s desktop or sandbox archive. Reading the archive may refresh your login. Wait for loading or deletion to finish before connecting. **Delete locally** removes one item, or a task and archive entries explicitly linked by task ID. Unlinked items remain until removed separately. No remote data is deleted. Archives with active or queued tasks are read-only. Sealed content is never decoded.
+
 Turning off task memory stops future saves and uploads but keeps the local archive. **Clear on disconnect** clears only the temporary session notes. To delete a local archive, close the session and run the matching command while still signed in. Add `--account NAME` for a named account. This can refresh your login but does not start a Skydive session or delete server data.
 
 ```sh
