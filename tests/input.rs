@@ -994,6 +994,142 @@ fn hyprland_text_stops_on_focus_change_or_lost_ack() -> Result<()> {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn hyprland_text_keeps_one_target_across_batches_and_controls() -> Result<()> {
+    isolated(
+        "hyprland_text_keeps_one_target_across_batches_and_controls",
+        async {
+            wayland_worker()?;
+            let mut desktop = Backend::open(&linux_options()).await?;
+            fs::write("switch-after-press", "")?;
+            for (text, sent, code) in [
+                ("a\n".to_owned(), 1, 30),
+                ("\tb".to_owned(), 1, 15),
+                ("\r\n\t".to_owned(), 1, 28),
+                ("a".repeat(41), 40, 30),
+            ] {
+                fs::write("active", r#"{"address":"0x1","xwayland":false}"#)?;
+                fs::write("packets", "")?;
+                let err = desktop
+                    .execute(&json!({"type":"computer.text","text":text}))
+                    .await
+                    .unwrap_err();
+                assert!(err.to_string().contains("focus changed"), "{err:#}");
+                assert_eq!(
+                    wayland_packets()?,
+                    vec![json!({"op":"press","code":code,"mods":0}); sent]
+                );
+            }
+            desktop.reset().await
+        },
+    )
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn hyprland_text_rejects_held_keys_even_for_controls() -> Result<()> {
+    isolated("hyprland_text_rejects_held_keys_even_for_controls", async {
+        wayland_worker()?;
+        let mut desktop = Backend::open(&linux_options()).await?;
+        for (key, text) in [("ctrl", "\n"), ("shift", "a"), ("w", "\t")] {
+            desktop
+                .execute(&json!({"type":"computer.hold","key":key}))
+                .await?;
+            let err = desktop
+                .execute(&json!({"type":"computer.text","text":text}))
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("Release held keys"), "{err:#}");
+            desktop.execute(&json!({"type":"computer.release"})).await?;
+        }
+        assert!(wayland_packets()?.iter().all(|p| p["op"] != "press"));
+        desktop.reset().await
+    })
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn hyprland_text_requires_verified_focus_without_replaying_via_fallbacks() -> Result<()> {
+    isolated(
+        "hyprland_text_requires_verified_focus_without_replaying_via_fallbacks",
+        async {
+            wayland_worker()?;
+            let mut desktop = Backend::open(&linux_options()).await?;
+            for (window, text) in [
+                (json!({}), "a"),
+                (json!({"address":""}), "\t"),
+                (json!({"address":"0x0","xwayland":false}), "é"),
+                (json!({"address":"0x1","xwayland":true}), "é"),
+                (json!({"address":"0x1","xwayland":true,"pid":42}), "é"),
+            ] {
+                fs::write("active", window.to_string())?;
+                assert!(
+                    desktop
+                        .execute(&json!({"type":"computer.text","text":text}))
+                        .await
+                        .is_err(),
+                    "{window}"
+                );
+            }
+            assert!(!std::path::Path::new("packets").exists());
+            let calls = fs::read_to_string("calls")?;
+            assert!(!calls.contains("wtype") && !calls.contains("ydotool"));
+            desktop.reset().await
+        },
+    )
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn hyprland_ydotool_stops_between_batches() -> Result<()> {
+    isolated("hyprland_ydotool_stops_between_batches", async {
+        fs::remove_file("wtype")?;
+        fs::write("switch-after-type", "")?;
+        let mut desktop = Backend::open(&linux_options()).await?;
+        let err = desktop
+            .execute(&json!({"type":"computer.text","text":"a".repeat(41)}))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("focus changed"), "{err:#}");
+        let calls = fs::read_to_string("calls")?;
+        let typed = calls
+            .lines()
+            .filter(|l| l.starts_with("ydotool type"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            typed,
+            [format!("ydotool type --key-delay 1 -- {}", "a".repeat(40))]
+        );
+        Ok(())
+    })
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn hyprland_launcher_text_never_targets_the_underlying_window() -> Result<()> {
+    isolated(
+        "hyprland_launcher_text_never_targets_the_underlying_window",
+        async {
+            fs::write("active", r#"{"address":"0x1","xwayland":true,"pid":42}"#)?;
+            let mut desktop = Backend::open(&linux_options()).await?;
+            desktop
+                .execute(&json!({"type":"computer.hotkey","name":"spotlight"}))
+                .await?;
+            let err = desktop
+                .execute(&json!({"type":"computer.text","text":"é\nprivate"}))
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("Launcher closed"), "{err:#}");
+            let calls = fs::read_to_string("calls")?;
+            assert!(calls.contains("wtype -s 45 -- é\n"));
+            assert!(calls.ends_with("ydotool key 28:1 28:0\n"));
+            assert!(!calls.contains("private"));
+            Ok(())
+        },
+    )
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn hyprland_unicode_chunks_preserve_utf8_boundaries() -> Result<()> {
     isolated("hyprland_unicode_chunks_preserve_utf8_boundaries", async {
         wayland_worker()?;
@@ -1578,8 +1714,11 @@ async fn hyprland() -> Result<()> {
     let calls = fs::read_to_string("calls")?;
     assert!(calls.contains("dms ipc call launcher open\ndms ipc call island status"));
     assert!(calls.contains("ydotool key 29:1 38:1 38:0 29:0"));
-    assert!(calls.contains("wtype -s 45 -- echo hi\nydotool key 28:1 28:0\nydotool key 15:1 15:0"));
     let input_calls = calls.replace("hyprctl activewindow -j\n", "");
+    assert!(
+        input_calls
+            .contains("wtype -s 45 -- echo hi\nydotool key 28:1 28:0\nydotool key 15:1 15:0")
+    );
     assert!(
         input_calls.ends_with("ydotool click 0x40\nwtype -s 45 -- first\nydotool click 0x80\n")
     );
