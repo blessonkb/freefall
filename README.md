@@ -101,7 +101,7 @@ Freefall now ships with the **Tandem brand identity** and a **transparent, colla
 
 ### Collapsible floating pill
 
-Starts as a minimal neutral capsule pill with the `ff.` mark, prompt, always-visible **Mic** toggle (animated level bars while listening), and circular power button to connect or stop. Click the prompt to widen it, drag the `ff.` mark to reposition it, or click the chevron to reveal full controls. Ordinary status updates stay out of the pill; warnings and errors expand a status line underneath.
+Starts as a minimal neutral capsule pill with the `ff.` mark, prompt, always-visible **Mic** toggle (animated level bars while listening), and circular power button to connect or stop. Drag the `ff.` mark to reposition it, or click the chevron to reveal full controls. Ordinary status updates stay out of the pill; warnings and errors expand a status line underneath.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/bar-pill-dark.webp">
@@ -219,7 +219,7 @@ nix run . -- --mode linux --bar
 freefall.exe --mode windows --bar
 ```
 
-- Opens as a compact transparent capsule pill with the `ff.` mark, an icon-only power button to connect or stop, and an always-visible **Mic** toggle (on by default outside planner mode, with live level bars while listening and click-to-mute). Clicking the prompt widens it; clicking the chevron expands switch toggles, **Test overlay**, **Log**, and **Settings**.
+- Opens as a compact transparent capsule pill with the `ff.` mark, an icon-only power button to connect or stop, and an always-visible **Mic** toggle (on by default outside planner mode, with live level bars while listening and click-to-mute). Clicking the chevron expands switch toggles, **Test overlay**, **Log**, and **Settings**.
 - **Settings** manages your account (**Settings → Account**) and configures theme, reasoning effort, FPS, timeout, session defaults, context, audio devices, wake-word options, and `@ff` local actions — applying live and auto-saving to `$XDG_CONFIG_HOME/freefall/config.toml` (`%APPDATA%\freefall\config.toml` on Windows).
 - **In-bar Sign-in:** If no account is signed in yet, the bar offers a **Sign in** button directly (browser PKCE OAuth with automatic device-code fallback) without needing a terminal or the `codex` CLI.
 - **Hyprland window rule:** Because the window is transparent around a rounded panel, add a rule for class `freefall-bar` (`float`, `decorate = false`, `no_shadow`, `no_blur`) so the compositor does not draw a frame around it.

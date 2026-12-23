@@ -62,12 +62,15 @@ pub const DOUBLE_ESCAPE_WINDOW: Duration = Duration::from_millis(800);
 pub const BAR_STATE_FILE_NAME: &str = "bar-state.json";
 const BAR_WIDTH_COLLAPSED: f32 = 480.0;
 const BAR_WIDTH_COMPACT: f32 = 360.0;
-const BAR_HEIGHT_INITIAL: f32 = 48.0;
-const PANEL_RADIUS: u8 = 22;
-const PILL_RADIUS: u8 = 24;
+// One 32 px row plus 9 px of padding above and below. Opening at the size the content needs
+// avoids a first resize, which Wayland can discard before the window's first configure.
+const BAR_HEIGHT_INITIAL: f32 = 50.0;
+// How far each smoothed corner reaches along the sides of the panel.
+const PANEL_CORNER: f32 = 28.0;
+const PILL_CORNER: f32 = 22.0;
 const SUBTAB_HEIGHT: f32 = 28.0;
 const RESIZE_RETRY_DELAY: Duration = Duration::from_millis(200);
-const MAX_RESIZE_RETRIES: u8 = 5;
+const MAX_RESIZE_RETRIES: u8 = 20;
 const ROW_LABEL_WIDTH: f32 = 104.0;
 const LOG_HEIGHT: f32 = 132.0;
 const CONTEXT_HEIGHT: f32 = 112.0;
@@ -3970,7 +3973,6 @@ struct BarApp {
     requested_size: Vec2,
     requested_at: Instant,
     resize_retries: u8,
-    prompt_open: bool,
     mic_smoother: MicLevelSmoother,
     last_confirm_id: Option<String>,
     copied_until: Option<(&'static str, Instant)>,
@@ -4028,7 +4030,6 @@ impl BarApp {
             requested_size: Vec2::new(BAR_WIDTH_COMPACT, BAR_HEIGHT_INITIAL),
             requested_at: Instant::now(),
             resize_retries: 0,
-            prompt_open: false,
             mic_smoother: MicLevelSmoother::default(),
             last_confirm_id: None,
             copied_until: None,
@@ -4474,11 +4475,7 @@ impl BarApp {
                     }
                 }
                 ui.spacing_mut().item_spacing.x = 2.0;
-                let input = self.prompt_field(ui, "Ask Skydive…", false);
-                // egui keeps widget focus after the window loses it.
-                let window_focused = ui.input(|i| i.focused);
-                self.prompt_open =
-                    !self.state.prompt_draft.is_empty() || (input.has_focus() && window_focused);
+                self.prompt_field(ui, "Ask Skydive…", false);
             });
         });
         if self.state.pending_confirm.is_some() {
@@ -7333,8 +7330,7 @@ impl BarApp {
     fn target_bar_width(&self) -> f32 {
         if self.state.expanded {
             expanded_bar_width(self.state.base_opts.mode)
-        } else if self.prompt_open
-            || self.state.pending_confirm.is_some()
+        } else if self.state.pending_confirm.is_some()
             || self
                 .state
                 .planner_status
@@ -7379,8 +7375,9 @@ impl BarApp {
         if (size - self.requested_size).abs().max_elem() < 0.5 {
             // The compositor sometimes drops a resize, which leaves the expanded controls
             // squeezed into the collapsed window. Ask again while the real size disagrees.
-            let actual = ctx.input(|i| i.viewport().inner_rect.map(|rect| rect.size()));
-            let mismatched = actual.is_some_and(|actual| (actual - size).abs().max_elem() > 2.0);
+            // `viewport().inner_rect` is always empty on Wayland; the drawable area is not.
+            let actual = ctx.input(|i| i.viewport_rect().size());
+            let mismatched = (actual - size).abs().max_elem() > 1.0;
             if !mismatched {
                 self.resize_retries = 0;
                 return;
@@ -7402,6 +7399,8 @@ impl BarApp {
         ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(size));
         ctx.send_viewport_cmd(ViewportCommand::MaxInnerSize(size));
         ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
+        // Come back to check that the window took the size.
+        ctx.request_repaint_after(RESIZE_RETRY_DELAY);
     }
 }
 
@@ -7787,17 +7786,18 @@ fn button_raw(
                 .color(tint.text)
                 .paint_at(ui, egui::Rect::from_center_size(center, Vec2::splat(13.0))),
             Lead::Power => {
-                // An open ring with a bar through the gap: the standard power symbol.
+                // An open ring with a bar through the gap: the standard power symbol. The gap
+                // makes it look low, so it sits a pixel above the geometric centre.
                 let stroke = Stroke::new(1.6, tint.text);
                 let ring: Vec<Pos2> = (0..=20)
                     .map(|i| {
                         let angle = (-55.0 + 290.0 * i as f32 / 20.0).to_radians();
-                        center + Vec2::new(5.2 * angle.cos(), 0.6 + 5.2 * angle.sin())
+                        center + Vec2::new(5.2 * angle.cos(), 5.2 * angle.sin() - 0.4)
                     })
                     .collect();
                 painter.add(egui::Shape::line(ring, stroke));
                 painter.line_segment(
-                    [center + Vec2::new(0.0, -6.2), center + Vec2::new(0.0, -0.4)],
+                    [center + Vec2::new(0.0, -7.2), center + Vec2::new(0.0, -1.4)],
                     stroke,
                 );
             }
@@ -7998,6 +7998,40 @@ fn toggle_chip(
     } else {
         response
     }
+}
+
+/// A rounded rectangle whose corners ease into the sides instead of meeting them as circular
+/// arcs. Each corner is a superellipse quadrant reaching `corner` along both sides.
+fn smooth_panel(rect: egui::Rect, corner: f32, fill: Color32, border: Color32) -> egui::Shape {
+    use std::f32::consts::{FRAC_PI_2, PI};
+    const STEPS: usize = 16;
+    const EXPONENT: f32 = 2.8;
+    // Keep the 1 px outline inside the window.
+    let rect = rect.shrink(0.5);
+    let reach = corner.min(rect.width() / 2.0).min(rect.height() / 2.0);
+    // Corner centres with the angle each quadrant starts at, clockwise from the top-left.
+    let corners = [
+        (Pos2::new(rect.left() + reach, rect.top() + reach), PI),
+        (
+            Pos2::new(rect.right() - reach, rect.top() + reach),
+            PI + FRAC_PI_2,
+        ),
+        (Pos2::new(rect.right() - reach, rect.bottom() - reach), 0.0),
+        (
+            Pos2::new(rect.left() + reach, rect.bottom() - reach),
+            FRAC_PI_2,
+        ),
+    ];
+    let mut points = Vec::with_capacity(4 * (STEPS + 1));
+    for (centre, start) in corners {
+        for step in 0..=STEPS {
+            let (sin, cos) = (start + FRAC_PI_2 * step as f32 / STEPS as f32).sin_cos();
+            let x = cos.abs().powf(2.0 / EXPONENT).copysign(cos) * reach;
+            let y = sin.abs().powf(2.0 / EXPONENT).copysign(sin) * reach;
+            points.push(centre + Vec2::new(x, y));
+        }
+    }
+    egui::Shape::convex_polygon(points, fill, Stroke::new(1.0, border))
 }
 
 fn action_button(
@@ -8505,25 +8539,25 @@ impl eframe::App for BarApp {
         }
 
         let expanded = self.state.expanded;
-        // The window is transparent; the rounded panel is the only visible surface.
-        let panel_frame = Frame::new()
-            .fill(p.panel)
-            .stroke(Stroke::new(1.0, p.border))
-            .corner_radius(CornerRadius::same(if expanded {
-                PANEL_RADIUS
-            } else {
-                PILL_RADIUS
-            }))
-            .inner_margin(if expanded {
-                Margin::symmetric(14, 12)
-            } else {
-                Margin::symmetric(8, 8)
-            });
+        // The window is transparent; the panel is the only visible surface. It is painted by
+        // hand inside the frame because egui frames only have circular corners.
+        let panel_frame = Frame::new().inner_margin(if expanded {
+            Margin::symmetric(15, 13)
+        } else {
+            Margin::symmetric(9, 9)
+        });
         let chrome_height = panel_frame.total_margin().sum().y;
 
         let content_height = egui::CentralPanel::default()
             .frame(panel_frame)
             .show(ui, |ui| {
+                let corner = if expanded { PANEL_CORNER } else { PILL_CORNER };
+                ui.ctx().layer_painter(ui.layer_id()).add(smooth_panel(
+                    ctx.viewport_rect(),
+                    corner,
+                    p.panel,
+                    p.border,
+                ));
                 // The panel's own min_rect already spans the window, so measure a
                 // nested scope or the bar could never shrink.
                 ui.scope(|ui| {
@@ -12073,12 +12107,10 @@ mod tests {
         let target = Vec2::new(752.0, 180.0);
         let stale = Vec2::new(BAR_WIDTH_COMPACT, BAR_HEIGHT_INITIAL);
         let run_fit = |app: &mut BarApp, actual: Vec2, at: Instant| {
-            let mut input = egui::RawInput::default();
-            input
-                .viewports
-                .entry(egui::ViewportId::ROOT)
-                .or_default()
-                .inner_rect = Some(egui::Rect::from_min_size(Pos2::ZERO, actual));
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, actual)),
+                ..Default::default()
+            };
             let mut out = ctx.run_ui(input, |_| {
                 app.fit_size_at(&ctx, target.x, target.y, at);
             });
@@ -12223,11 +12255,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
-                    let frame = Frame::new()
-                        .fill(app.palette.panel)
-                        .stroke(Stroke::new(1.0, app.palette.border))
-                        .corner_radius(CornerRadius::same(PILL_RADIUS))
-                        .inner_margin(Margin::symmetric(8, 8));
+                    let frame = Frame::new().inner_margin(Margin::symmetric(9, 9));
                     egui::CentralPanel::default().frame(frame).show(ui, |ui| {
                         app.collapsed_ui(ui, &ctx, now);
                     });
