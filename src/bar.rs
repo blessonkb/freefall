@@ -68,6 +68,15 @@ const PILL_RADIUS: u8 = 24;
 const SUBTAB_HEIGHT: f32 = 28.0;
 const RESIZE_RETRY_DELAY: Duration = Duration::from_millis(200);
 const MAX_RESIZE_RETRIES: u8 = 5;
+const MAX_DISCLOSURE_ANIMATION_SECS: f32 = 0.15;
+
+fn prompt_id() -> egui::Id {
+    egui::Id::unique("bar_prompt")
+}
+
+fn disclosure_id() -> egui::Id {
+    egui::Id::unique("bar_disclosure")
+}
 const ROW_LABEL_WIDTH: f32 = 104.0;
 const LOG_HEIGHT: f32 = 132.0;
 const CONTEXT_HEIGHT: f32 = 112.0;
@@ -3971,6 +3980,7 @@ struct BarApp {
     requested_at: Instant,
     resize_retries: u8,
     prompt_open: bool,
+    keep_prompt_focus: bool,
     mic_smoother: MicLevelSmoother,
     last_confirm_id: Option<String>,
     copied_until: Option<(&'static str, Instant)>,
@@ -4029,6 +4039,7 @@ impl BarApp {
             requested_at: Instant::now(),
             resize_retries: 0,
             prompt_open: false,
+            keep_prompt_focus: false,
             mic_smoother: MicLevelSmoother::default(),
             last_confirm_id: None,
             copied_until: None,
@@ -4174,11 +4185,31 @@ impl BarApp {
     }
 
     fn show_status(ui: &mut egui::Ui, text: RichText) {
-        ui.add(egui::Label::new(text.clone()).truncate())
-            .on_hover_ui(|ui| {
-                ui.set_max_width(360.);
-                ui.add(egui::Label::new(text).wrap());
-            });
+        if text.is_empty() {
+            return;
+        }
+        let viewport_width = ui.ctx().content_rect().width();
+        let max_width = if viewport_width.is_finite() {
+            (viewport_width - 24.0).clamp(160.0, 360.0)
+        } else {
+            360.0
+        };
+        let response = ui.add(
+            egui::Label::new(text.clone())
+                .truncate()
+                .show_tooltip_when_elided(false),
+        );
+        let elided = response.intrinsic_size().is_some_and(|size| {
+            size.x > response.rect.width() + 0.5 || size.y > response.rect.height() + 0.5
+        });
+        if elided {
+            egui::Tooltip::for_enabled(&response)
+                .width(max_width)
+                .show(|ui| {
+                    ui.set_max_width(max_width);
+                    ui.add(egui::Label::new(text).wrap());
+                });
+        }
     }
 
     /// Close, expand/collapse, session and mic buttons, laid out right to left.
@@ -4222,13 +4253,14 @@ impl BarApp {
         } else {
             "Show controls and log"
         });
+        // window_controls runs before prompt_field in the same frame, so flag
+        // prompt_field to skip surrender_focus on the toggle press/click frames.
+        let keep_on_toggle = toggle.clicked_by(egui::PointerButton::Primary)
+            || (toggle.is_pointer_button_down_on() && ctx.input(|i| i.pointer.primary_pressed()));
+        if keep_on_toggle && ctx.memory(|m| m.has_focus(prompt_id())) {
+            self.keep_prompt_focus = true;
+        }
         if toggle.clicked() {
-            let prompt = egui::Id::unique("bar_prompt");
-            if toggle.clicked_by(egui::PointerButton::Primary)
-                && ctx.memory(|m| m.had_focus_last_frame(prompt))
-            {
-                ctx.memory_mut(|m| m.request_focus(prompt));
-            }
             if expanded {
                 self.flush_settings(ctx);
             }
@@ -4301,12 +4333,21 @@ impl BarApp {
         } else {
             p.panel
         };
+        let keep_focus = std::mem::take(&mut self.keep_prompt_focus);
+        let prev_surrender = keep_focus.then(|| {
+            ui.ctx().options_mut(|options| {
+                std::mem::replace(
+                    &mut options.input_options.surrender_focus_on,
+                    egui::SurrenderFocusOn::Never,
+                )
+            })
+        });
         let draft = &mut self.state.prompt_draft;
         let input = ui.add_sized(
             Vec2::new(ui.available_width(), ButtonSpec::CLOSE.height),
             TextEdit::singleline(draft)
                 // Use one selection and undo history in both layouts.
-                .id(egui::Id::unique("bar_prompt"))
+                .id(prompt_id())
                 .font(FontId::proportional(14.5))
                 .hint_text(RichText::new(hint).color(p.faint))
                 .frame(
@@ -4316,6 +4357,10 @@ impl BarApp {
                         .inner_margin(Margin::symmetric(12, 7)),
                 ),
         );
+        if let Some(prev) = prev_surrender {
+            ui.ctx()
+                .options_mut(|options| options.input_options.surrender_focus_on = prev);
+        }
         let enter_pressed = input.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
         if (enter_pressed || send_clicked)
             && let Some(action) = self.state.submit_prompt()
@@ -5353,8 +5398,9 @@ impl BarApp {
                 keycap(ui, &p, "Esc");
                 ui.add_space(4.0);
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    let status = self.status_text(now).unwrap_or_default();
-                    Self::show_status(ui, status);
+                    if let Some(status) = self.status_text(now) {
+                        Self::show_status(ui, status);
+                    }
                 });
             });
         });
@@ -7835,7 +7881,7 @@ fn button_raw(
                 ));
             }
             Lead::Expand { progress } => {
-                let dy = 2.0 - 4.0 * progress;
+                let dy = 2.0 - 4.0 * progress.clamp(0.0, 1.0);
                 let points = vec![
                     center + Vec2::new(-4.0, -dy),
                     center + Vec2::new(0.0, dy),
@@ -8194,8 +8240,12 @@ fn mic_button(ui: &mut egui::Ui, p: &Palette, state: &BarState, level: f32) -> e
 // Animate only the indicator. Moving or resizing the native window on
 // interpolated frames can put Stop under a pointer aimed at another button.
 fn disclosure_progress(ctx: &egui::Context, expanded: bool, seconds: f32) -> f32 {
+    disclosure_progress_with_enabled(ctx, expanded, seconds, client_area_animation_enabled())
+}
+
+fn client_area_animation_enabled() -> bool {
     #[cfg(windows)]
-    let enabled = {
+    {
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
         };
@@ -8210,17 +8260,27 @@ fn disclosure_progress(ctx: &egui::Context, expanded: bool, seconds: f32) -> f32
             ) != 0
                 && animate != 0
         }
-    };
-    #[cfg(not(windows))]
-    let enabled = true;
-    if !enabled || seconds <= 0. {
-        return if expanded { 1. } else { 0. };
     }
-    ctx.animate_bool_with_time(
-        egui::Id::unique("bar_disclosure"),
-        expanded,
-        seconds.min(0.15),
-    )
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
+fn disclosure_progress_with_enabled(
+    ctx: &egui::Context,
+    expanded: bool,
+    seconds: f32,
+    enabled: bool,
+) -> f32 {
+    // Always feed egui's animation manager (using 0.0 when disabled) so
+    // re-enabling animations later never interpolates from a stale state.
+    let duration = if enabled && seconds > 0.0 {
+        seconds.min(MAX_DISCLOSURE_ANIMATION_SECS)
+    } else {
+        0.0
+    };
+    ctx.animate_bool_with_time(disclosure_id(), expanded, duration)
 }
 
 fn primary_session_button(ui: &mut egui::Ui, p: &Palette, state: &BarState) -> egui::Response {
@@ -8555,6 +8615,7 @@ impl eframe::App for BarApp {
         }
 
         let expanded = self.state.expanded;
+        self.keep_prompt_focus = false;
         // The window is transparent; the rounded panel is the only visible surface.
         let panel_frame = Frame::new()
             .fill(p.panel)
@@ -11979,54 +12040,418 @@ mod tests {
         Ok(())
     }
 
+    fn find_toggle_center(shapes: &[egui::epaint::ClippedShape]) -> Pos2 {
+        shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Path(path)
+                    if path.points.len() == 3
+                        && !path.closed
+                        && (path.points[2].x - path.points[0].x - 8.0).abs() < 0.5 =>
+                {
+                    let center = Pos2::new(
+                        (path.points[0].x + path.points[2].x) * 0.5,
+                        (path.points[0].y + path.points[1].y) * 0.5,
+                    );
+                    Some(center)
+                }
+                _ => None,
+            })
+            .min_by(|a, b| a.y.total_cmp(&b.y))
+            .expect("expected disclosure chevron path in rendered bar")
+    }
+
+    fn run_bar_frame(
+        ctx: &egui::Context,
+        app: &mut BarApp,
+        now: Instant,
+        time: f64,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        let expanded = app.state.expanded;
+        app.keep_prompt_focus = false;
+        let width = app.target_bar_width();
+        let height = if expanded { 240.0 } else { 72.0 };
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    Pos2::ZERO,
+                    Vec2::new(width, height),
+                )),
+                focused: true,
+                time: Some(time),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                let frame = Frame::new()
+                    .fill(app.palette.panel)
+                    .stroke(Stroke::new(1.0, app.palette.border))
+                    .corner_radius(CornerRadius::same(if expanded {
+                        PANEL_RADIUS
+                    } else {
+                        PILL_RADIUS
+                    }))
+                    .inner_margin(if expanded {
+                        Margin::symmetric(14, 12)
+                    } else {
+                        Margin::symmetric(8, 8)
+                    });
+                egui::CentralPanel::default().frame(frame).show(ui, |ui| {
+                    if expanded {
+                        app.expanded_ui(ui, ctx, now);
+                    } else {
+                        app.collapsed_ui(ui, ctx, now);
+                    }
+                });
+            },
+        );
+        output.textures_delta.clear();
+        output
+    }
+
     #[test]
-    fn prompt_selection_survives_both_layout_changes_at_different_scales() {
-        for theme in ["light", "dark"] {
+    fn prompt_focus_selection_and_undo_survive_toggle_click_in_both_layouts() {
+        use egui::text::{CCursor, CCursorRange};
+
+        let now = Instant::now();
+        for surrender_mode in [
+            egui::SurrenderFocusOn::Clicks,
+            egui::SurrenderFocusOn::Presses,
+        ] {
+            for theme in ["light", "dark"] {
+                let ctx = egui::Context::default();
+                ctx.options_mut(|o| o.input_options.surrender_focus_on = surrender_mode);
+                let opts = Options::parse_from(["freefall", "--bar", "--bar-theme", theme]);
+                let (mut app, _actions) = test_bar_app(&ctx, opts);
+                configure_visuals(&ctx, &app.palette);
+                let base_draft = "未发送 ".repeat(80);
+                app.state.prompt_draft = base_draft.clone();
+                let id = prompt_id();
+
+                // Frame 0: render collapsed bar and focus the prompt at the end.
+                let mut time = 0.0;
+                let _ = run_bar_frame(&ctx, &mut app, now, time, vec![]);
+                ctx.memory_mut(|m| m.request_focus(id));
+                let end = app.state.prompt_draft.chars().count();
+                let mut editor = TextEdit::load_state(&ctx, id).expect("prompt state");
+                editor
+                    .cursor
+                    .set_char_range(Some(CCursorRange::one(CCursor::new(end))));
+                TextEdit::store_state(&ctx, id, editor);
+
+                // Frame 1: type extra text so undo history is populated and horizontal scroll advances.
+                time += 0.5;
+                let _ = run_bar_frame(
+                    &ctx,
+                    &mut app,
+                    now,
+                    time,
+                    vec![egui::Event::Text("结尾".into())],
+                );
+                let expected_draft = format!("{base_draft}结尾");
+                assert_eq!(app.state.prompt_draft, expected_draft);
+                assert!(ctx.memory(|m| m.has_focus(id)));
+
+                // Select a range near the end so both selection and scroll offset are non-trivial.
+                let total_chars = app.state.prompt_draft.chars().count();
+                let selection =
+                    CCursorRange::two(CCursor::new(total_chars - 4), CCursor::new(total_chars - 1));
+                let mut editor = TextEdit::load_state(&ctx, id).expect("prompt state");
+                editor.cursor.set_char_range(Some(selection));
+                TextEdit::store_state(&ctx, id, editor);
+
+                // Frame 2: paint with the selection applied.
+                time += 0.1;
+                let mut out = run_bar_frame(&ctx, &mut app, now, time, vec![]);
+                assert!(ctx.memory(|m| m.has_focus(id)));
+
+                // Click the real toggle button twice: collapsed -> expanded -> collapsed,
+                // across different scale factors.
+                for (step, (scale, expected_expanded)) in
+                    [(1.5, true), (2.0, false)].into_iter().enumerate()
+                {
+                    let toggle_pos = find_toggle_center(&out.shapes);
+                    ctx.set_pixels_per_point(scale);
+
+                    // Press on toggle.
+                    time += 0.05;
+                    run_bar_frame(
+                        &ctx,
+                        &mut app,
+                        now,
+                        time,
+                        vec![
+                            egui::Event::PointerMoved(toggle_pos),
+                            egui::Event::PointerButton {
+                                pos: toggle_pos,
+                                button: egui::PointerButton::Primary,
+                                pressed: true,
+                                modifiers: egui::Modifiers::NONE,
+                            },
+                        ],
+                    );
+                    assert!(
+                        ctx.memory(|m| m.has_focus(id)),
+                        "prompt lost focus on toggle press (step {step}, theme {theme}, mode {surrender_mode:?})"
+                    );
+
+                    // Release on toggle (triggers toggle.clicked()).
+                    time += 0.05;
+                    run_bar_frame(
+                        &ctx,
+                        &mut app,
+                        now,
+                        time,
+                        vec![
+                            egui::Event::PointerMoved(toggle_pos),
+                            egui::Event::PointerButton {
+                                pos: toggle_pos,
+                                button: egui::PointerButton::Primary,
+                                pressed: false,
+                                modifiers: egui::Modifiers::NONE,
+                            },
+                        ],
+                    );
+                    assert_eq!(app.state.expanded, expected_expanded);
+                    assert!(
+                        ctx.memory(|m| m.has_focus(id)),
+                        "prompt lost focus on toggle click frame (step {step}, theme {theme}, mode {surrender_mode:?})"
+                    );
+
+                    // Next frame renders the new layout.
+                    time += 0.05;
+                    out = run_bar_frame(&ctx, &mut app, now, time, vec![]);
+                    assert!(
+                        ctx.memory(|m| m.has_focus(id)),
+                        "prompt lost focus after layout switch (step {step}, theme {theme}, mode {surrender_mode:?})"
+                    );
+                    let editor = TextEdit::load_state(&ctx, id).expect("prompt state");
+                    let range = editor.cursor.char_range().expect("cursor range");
+                    assert_eq!(
+                        range.as_sorted_char_range(),
+                        selection.as_sorted_char_range()
+                    );
+                    assert_eq!(app.state.prompt_draft, expected_draft);
+                }
+
+                // Undo still reverses the edit performed before the layout switches.
+                time += 0.05;
+                run_bar_frame(
+                    &ctx,
+                    &mut app,
+                    now,
+                    time,
+                    vec![egui::Event::Key {
+                        key: Key::Z,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::COMMAND,
+                    }],
+                );
+                assert_eq!(app.state.prompt_draft, base_draft);
+            }
+        }
+    }
+
+    #[test]
+    fn toggle_click_does_not_steal_focus_when_prompt_was_unfocused() {
+        let now = Instant::now();
+        let ctx = egui::Context::default();
+        let opts = Options::parse_from(["freefall", "--bar"]);
+        let (mut app, _actions) = test_bar_app(&ctx, opts);
+        configure_visuals(&ctx, &app.palette);
+        let id = prompt_id();
+
+        let mut time = 0.0;
+        let mut out = run_bar_frame(&ctx, &mut app, now, time, vec![]);
+        assert!(!ctx.memory(|m| m.has_focus(id)));
+
+        for expected_expanded in [true, false] {
+            let toggle_pos = find_toggle_center(&out.shapes);
+            time += 0.05;
+            run_bar_frame(
+                &ctx,
+                &mut app,
+                now,
+                time,
+                vec![
+                    egui::Event::PointerMoved(toggle_pos),
+                    egui::Event::PointerButton {
+                        pos: toggle_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            time += 0.05;
+            run_bar_frame(
+                &ctx,
+                &mut app,
+                now,
+                time,
+                vec![
+                    egui::Event::PointerMoved(toggle_pos),
+                    egui::Event::PointerButton {
+                        pos: toggle_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            assert_eq!(app.state.expanded, expected_expanded);
+            time += 0.05;
+            out = run_bar_frame(&ctx, &mut app, now, time, vec![]);
+            assert!(
+                !ctx.memory(|m| m.has_focus(id)),
+                "toggle click must not steal focus onto an unfocused prompt"
+            );
+        }
+    }
+
+    #[test]
+    fn status_hover_shows_single_tooltip_only_when_elided() {
+        let run_hover_case = |status: &str, viewport_width: f32| -> (usize, f32) {
             let ctx = egui::Context::default();
-            let opts = Options::parse_from(["freefall", "--bar", "--bar-theme", theme]);
-            let (mut app, _actions) = test_bar_app(&ctx, opts);
-            configure_visuals(&ctx, &app.palette);
-            app.state.prompt_draft = "未发送 ".repeat(120);
-            let id = egui::Id::unique("bar_prompt");
-            for (index, expanded) in [false, true, false].into_iter().enumerate() {
-                app.state.expanded = expanded;
-                ctx.set_pixels_per_point([1., 1.5, 2.][index]);
-                let mut output = ctx.run_ui(
+            let mut label_center = Pos2::ZERO;
+            let mut tooltip_texts = 0usize;
+            let mut tooltip_max_width = 0.0f32;
+            for (step, time) in [0.0, 0.1, 1.0, 1.1].into_iter().enumerate() {
+                let events = if step == 1 {
+                    vec![egui::Event::PointerMoved(label_center)]
+                } else {
+                    vec![]
+                };
+                let mut out = ctx.run_ui(
                     egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            Pos2::ZERO,
+                            Vec2::new(viewport_width, 120.0),
+                        )),
                         focused: true,
+                        time: Some(time),
+                        events,
                         ..Default::default()
                     },
                     |ui| {
-                        let r = ui
-                            .push_id(expanded, |ui| app.prompt_field(ui, "Ask", false))
-                            .inner;
-                        assert_eq!(r.id, id);
-                        use egui::text::{CCursor, CCursorRange};
-                        let selection = CCursorRange::two(CCursor::new(1), CCursor::new(3));
-                        let mut editor = TextEdit::load_state(&ctx, id).unwrap();
-                        if index == 0 {
-                            r.request_focus();
-                            editor.cursor.set_char_range(Some(selection));
-                            TextEdit::store_state(&ctx, id, editor);
-                        } else {
-                            assert!(r.has_focus());
-                            let range = editor.cursor.char_range().unwrap();
-                            assert_eq!(
-                                range.as_sorted_char_range(),
-                                selection.as_sorted_char_range()
-                            );
-                        }
-                        assert_eq!(
-                            disclosure_progress(&ctx, expanded, 0.),
-                            if expanded { 1. } else { 0. }
-                        );
-                        BarApp::show_status(ui, RichText::new("长提示".repeat(120)));
+                        egui::CentralPanel::default().show(ui, |ui| {
+                            let scope = ui.scope(|ui| {
+                                BarApp::show_status(ui, RichText::new(status).size(12.0));
+                            });
+                            label_center = scope.response.rect.center();
+                        });
                     },
                 );
-                output.textures_delta.clear();
-                assert_eq!(app.state.prompt_draft, "未发送 ".repeat(120));
+                out.textures_delta.clear();
+                if step == 3 {
+                    let tooltip_shapes: Vec<_> = out
+                        .shapes
+                        .iter()
+                        .filter(|s| {
+                            if let egui::Shape::Text(t) = &s.shape {
+                                t.galley.job.text == status
+                            } else {
+                                false
+                            }
+                        })
+                        .collect();
+                    // The label itself renders the status text once (when non-empty);
+                    // each active tooltip adds another text shape with the full text.
+                    let label_occurrences = usize::from(!status.is_empty());
+                    tooltip_texts = tooltip_shapes.len().saturating_sub(label_occurrences);
+                    for s in tooltip_shapes.iter().skip(label_occurrences) {
+                        if let egui::Shape::Text(t) = &s.shape {
+                            tooltip_max_width = tooltip_max_width.max(t.galley.size().x);
+                        }
+                    }
+                }
             }
+            (tooltip_texts, tooltip_max_width)
+        };
+
+        // Long truncated Unicode status shows exactly one wrapped tooltip within viewport bounds.
+        let long = "长提示 ".repeat(40);
+        let (count, width) = run_hover_case(&long, BAR_WIDTH_COMPACT);
+        assert_eq!(count, 1, "truncated status must show exactly one tooltip");
+        assert!(
+            width <= BAR_WIDTH_COMPACT - 24.0 + 1.0,
+            "tooltip text width {width} must fit inside compact bar"
+        );
+
+        // Multi-line status truncated to a single row also shows one tooltip.
+        let (multiline_count, _) = run_hover_case("Line one\nLine two", BAR_WIDTH_COMPACT);
+        assert_eq!(
+            multiline_count, 1,
+            "multiline truncated status must show one tooltip"
+        );
+
+        // Short status that fits without truncation does not show a redundant tooltip.
+        let (short_count, _) = run_hover_case("Connected", BAR_WIDTH_COMPACT);
+        assert_eq!(
+            short_count, 0,
+            "non-truncated status must not show a hover tooltip"
+        );
+
+        // Empty status renders nothing and shows no tooltip.
+        let (empty_count, _) = run_hover_case("", BAR_WIDTH_COMPACT);
+        assert_eq!(empty_count, 0, "empty status must not show a hover tooltip");
+    }
+
+    #[test]
+    fn disclosure_progress_animates_and_respects_disabled_or_zero_duration() {
+        let ctx = egui::Context::default();
+        let step = |time: f64, expanded: bool, seconds: f32, enabled: bool| -> (f32, Duration) {
+            let mut progress = 0.0;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(time),
+                    predicted_dt: 1.0 / 60.0,
+                    ..Default::default()
+                },
+                |_| {
+                    progress = disclosure_progress_with_enabled(&ctx, expanded, seconds, enabled);
+                },
+            );
+            out.textures_delta.clear();
+            let delay = out
+                .viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .map(|vp| vp.repaint_delay)
+                .unwrap_or(Duration::MAX);
+            (progress, delay)
+        };
+
+        // Initial collapsed state settles at 0.0 with no animation repaint.
+        let (p0, _) = step(0.0, false, 0.15, true);
+        assert_eq!(p0, 0.0);
+
+        // Toggling open with animation enabled interpolates smoothly and requests repaints.
+        let (mid, delay) = step(0.05, true, 0.15, true);
+        assert!(mid > 0.0 && mid < 1.0, "expected mid-animation, got {mid}");
+        assert_eq!(delay, Duration::ZERO);
+
+        // Advances to 1.0 once duration elapses.
+        let (done, _) = step(0.5, true, 0.15, true);
+        assert_eq!(done, 1.0);
+
+        // Zero, negative, NaN durations and disabled flag snap immediately without repainting.
+        for (expanded, seconds, enabled) in [
+            (false, 0.0, true),
+            (true, -0.5, true),
+            (false, f32::NAN, true),
+            (true, 0.15, false),
+        ] {
+            let (p, _) = step(1.0, expanded, seconds, enabled);
+            assert_eq!(p, if expanded { 1.0 } else { 0.0 });
         }
+
+        // After snapping to `true` while disabled, re-enabling animations stays at 1.0
+        // rather than animating from a stale pre-disabled value.
+        let (resumed, _) = step(1.05, true, 0.15, true);
+        assert_eq!(resumed, 1.0);
     }
 
     #[test]
