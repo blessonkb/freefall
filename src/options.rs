@@ -2187,6 +2187,7 @@ argv = ["uname", "-sm"]
             ios_wda_url: None,
             ios_mjpeg_url: None,
             ios_view: None,
+            windows_action_speed: None,
             actions: Actions::default(),
         };
         updated.set_wake_config(&WakeConfig {

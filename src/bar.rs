@@ -793,6 +793,7 @@ pub struct SettingsEditor {
     pub hyprland_bindings: bool,
     pub portal_input: PortalInputMode,
     pub ios_view: IosView,
+    windows_action_speed: crate::config::ActionSpeed,
     pub monitors: Monitors,
     pub context: String,
     pub mic: bool,
@@ -860,6 +861,7 @@ impl SettingsEditor {
             hyprland_bindings: cfg.hyprland_bindings.unwrap_or(true),
             portal_input: cfg.portal_input.unwrap_or_default(),
             ios_view: cfg.ios_view.unwrap_or_default(),
+            windows_action_speed: cfg.windows_action_speed.unwrap_or_default(),
             monitors: cfg.monitors.clone().unwrap_or_default(),
             context: cfg.context.clone().unwrap_or_default(),
             mic: cfg.mic.unwrap_or(crate::config::DEFAULT_MIC),
@@ -1003,6 +1005,11 @@ impl SettingsEditor {
             ios_wda_url: base.ios_wda_url.clone(),
             ios_mjpeg_url: base.ios_mjpeg_url.clone(),
             ios_view: merge_setting(base.ios_view, self.ios_view, IosView::default()),
+            windows_action_speed: merge_setting(
+                base.windows_action_speed,
+                self.windows_action_speed,
+                crate::config::ActionSpeed::default(),
+            ),
             actions: self.actions.clone(),
         };
         cfg.validate()?;
@@ -6062,6 +6069,37 @@ impl BarApp {
             });
         }
 
+        if is_windows_mode {
+            use crate::config::ActionSpeed;
+            ui.horizontal(|ui| {
+                row_label(ui, p, "Action speed");
+                segmented(ui, p, |ui| {
+                    for (speed, label) in [
+                        (ActionSpeed::Deliberate, "deliberate"),
+                        (ActionSpeed::Balanced, "balanced"),
+                        (ActionSpeed::Fast, "fast"),
+                    ] {
+                        let tint = if s.windows_action_speed == speed {
+                            p.segment_on()
+                        } else {
+                            p.segment_off()
+                        };
+                        if button(ui, label, tint, Lead::None, true, ButtonSpec::SEGMENT)
+                            .on_hover_text(
+                                "Pace of pointer motion, clicks and typing. \
+                                 Applies on the next connection.",
+                            )
+                            .clicked()
+                            && s.windows_action_speed != speed
+                        {
+                            s.windows_action_speed = speed;
+                            *save_immediate = true;
+                        }
+                    }
+                });
+            });
+        }
+
         // FPS + Timeout
         ui.horizontal(|ui| {
             row_label(ui, p, "Capture FPS");
@@ -10301,6 +10339,28 @@ mod tests {
         state.apply_saved_config(&saved);
         assert!(state.overlay);
         assert!(state.session_options(None).overlay());
+        Ok(())
+    }
+
+    #[test]
+    fn action_speed_is_independent_of_reasoning_and_capture_rate() -> Result<()> {
+        use crate::config::ActionSpeed;
+        let mut s =
+            SettingsEditor::from_options(&Options::parse_from(["freefall", "--mode", "windows"]));
+        let defaults = s.to_config_file()?;
+        assert!(defaults.windows_action_speed.is_none());
+        for mode in [
+            ActionSpeed::Balanced,
+            ActionSpeed::Deliberate,
+            ActionSpeed::Fast,
+        ] {
+            s.windows_action_speed = mode;
+            let cfg: ConfigFile = toml::from_str(&toml::to_string(&s.to_config_file()?)?)?;
+            assert_eq!(cfg.windows_action_speed.unwrap_or_default(), mode);
+            assert_eq!(cfg.reasoning_effort, defaults.reasoning_effort);
+            assert_eq!(cfg.fps, defaults.fps);
+        }
+        assert!(toml::from_str::<ConfigFile>("windows_action_speed='invalid'").is_err());
         Ok(())
     }
 
