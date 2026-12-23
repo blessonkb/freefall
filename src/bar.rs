@@ -57,6 +57,8 @@ mod planner;
 mod windows_corners;
 #[cfg(any(windows, test))]
 mod windows_drag;
+#[cfg(any(windows, test))]
+mod windows_shortcuts;
 #[cfg(target_os = "linux")]
 mod x11;
 
@@ -778,6 +780,8 @@ pub struct SettingsEditor {
     pub tab: SettingsTab,
     pub bar_theme: BarTheme,
     pub close_to_tray: bool,
+    windows_show_hotkey: Option<String>,
+    windows_stop_hotkey: Option<String>,
     pub auto_update: bool,
     pub reasoning_effort: String,
     pub fps: f64,
@@ -838,6 +842,8 @@ impl SettingsEditor {
             base_config: cfg.clone(),
             bar_theme: cfg.bar_theme.unwrap_or_default(),
             close_to_tray: cfg.close_to_tray.unwrap_or(false),
+            windows_show_hotkey: cfg.windows_show_hotkey.clone(),
+            windows_stop_hotkey: cfg.windows_stop_hotkey.clone(),
             auto_update: cfg
                 .auto_update
                 .unwrap_or(crate::config::DEFAULT_AUTO_UPDATE),
@@ -950,6 +956,8 @@ impl SettingsEditor {
         };
         let cfg = ConfigFile {
             bar_theme: merge_setting(base.bar_theme, self.bar_theme, BarTheme::default()),
+            windows_show_hotkey: self.windows_show_hotkey.clone(),
+            windows_stop_hotkey: self.windows_stop_hotkey.clone(),
             close_to_tray: merge_setting(base.close_to_tray, self.close_to_tray, false),
             auto_update: merge_setting(
                 base.auto_update,
@@ -1329,6 +1337,8 @@ enum BarEvent {
     SignInCancelled,
     /// Another `freefall --bar` launch asked this instance to show and focus its window.
     Activate,
+    #[cfg(any(windows, test))]
+    Hotkey(i32, isize),
     /// Action triggered from the desktop system tray icon or menu.
     Tray(TrayCommand),
     UpdateCheckResult {
@@ -1403,6 +1413,8 @@ pub struct BarState {
     pub logs: VecDeque<LogEntry>,
     pub log_copy_feedback: Option<(LogCopyFeedback, Instant)>,
     pub double_escape: DoubleEscape,
+    #[cfg(any(windows, test))]
+    shortcuts: windows_shortcuts::Bindings,
 }
 
 impl BarState {
@@ -1469,6 +1481,8 @@ impl BarState {
             logs: VecDeque::new(),
             log_copy_feedback: None,
             double_escape: DoubleEscape::new(),
+            #[cfg(any(windows, test))]
+            shortcuts: windows_shortcuts::Bindings::default(),
         }
     }
 
@@ -1499,6 +1513,21 @@ impl BarState {
     /// True when the active desktop backend supports Wayland layer-shell animations.
     fn typewriter_supported(&self) -> bool {
         typewriter_supported_for(self.base_opts.mode, self.compositor) && self.layer_shell_available
+    }
+
+    #[cfg(windows)]
+    fn sync_shortcuts(&mut self) {
+        const WARNING: &str = "Global shortcut unavailable. Check Settings → General.";
+        if self.shortcuts.sync(&self.base_opts.loaded_config) {
+            if self.status_line != WARNING {
+                self.status_tone = Tone::Warning;
+                self.status_line = WARNING.into();
+                self.push_log(LogKind::Error, WARNING);
+            }
+        } else if self.status_line == WARNING {
+            self.status_line.clear();
+            self.status_tone = Tone::Info;
+        }
     }
 
     pub fn apply_saved_config(&mut self, cfg: &ConfigFile) -> BarAction {
@@ -2583,6 +2612,19 @@ impl BarState {
                     self.status_line = "Sign-in canceled".into();
                     self.status_tone = Tone::Info;
                 }
+            }
+            #[cfg(any(windows, test))]
+            BarEvent::Hotkey(id, param) => {
+                use windows_shortcuts::Shortcut;
+                return Some(match self.shortcuts.action(id, param)? {
+                    Shortcut::Show => self.handle_activate(),
+                    Shortcut::Stop => TrayCommandEffect {
+                        action: Some(
+                            self.trigger_emergency_stop("Session stopped by global shortcut"),
+                        ),
+                        ..TrayCommandEffect::none()
+                    },
+                });
             }
             BarEvent::Activate => return Some(self.handle_activate()),
             BarEvent::Tray(cmd) => return Some(self.handle_tray_command(cmd)),
@@ -3999,6 +4041,8 @@ impl BarApp {
     ) -> Self {
         let palette = Palette::for_theme(opts.bar_theme());
         let mut state = BarState::new(opts);
+        #[cfg(windows)]
+        state.sync_shortcuts();
         #[cfg(target_os = "linux")]
         if state.compositor == Compositor::X11 {
             state.refresh_x11();
@@ -4062,6 +4106,8 @@ impl BarApp {
 
     fn apply_saved_config(&mut self, ctx: &egui::Context, cfg: &ConfigFile) {
         let action = self.state.apply_saved_config(cfg);
+        #[cfg(windows)]
+        self.state.sync_shortcuts();
         let new_palette = Palette::for_theme(self.state.base_opts.bar_theme());
         if new_palette.dark != self.palette.dark {
             self.palette = new_palette;
@@ -4074,6 +4120,15 @@ impl BarApp {
     fn save_settings_now(&mut self, ctx: &egui::Context) {
         if let Some(cfg) = self.state.settings.save_now() {
             self.apply_saved_config(ctx, &cfg);
+        } else {
+            let cfg = &self.state.base_opts.loaded_config;
+            let settings = &mut self.state.settings;
+            settings
+                .windows_show_hotkey
+                .clone_from(&cfg.windows_show_hotkey);
+            settings
+                .windows_stop_hotkey
+                .clone_from(&cfg.windows_stop_hotkey);
         }
     }
 
@@ -6255,6 +6310,10 @@ impl BarApp {
             });
         }
 
+        #[cfg(any(windows, test))]
+        if (cfg!(windows) || is_windows_mode) && self.state.shortcuts.editor(ui, p, s) {
+            *save_immediate = true;
+        }
         if cfg!(windows) || is_windows_mode {
             ui.horizontal_wrapped(|ui| {
                 row_label(ui, p, "Windows monitors");
@@ -8651,6 +8710,8 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
     );
 
     let relaunch_after_exit: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
+    #[cfg(windows)]
+    let hotkeys = windows_shortcuts::on_message(event_tx.clone(), repaint.clone());
     let driver = spawn_driver(
         &runtime,
         opts.clone(),
@@ -8691,6 +8752,8 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
         viewport = viewport.with_position(pos);
     }
     let native_options = eframe::NativeOptions {
+        #[cfg(windows)]
+        event_loop_builder: Some(hotkeys),
         viewport,
         ..Default::default()
     };
@@ -12034,6 +12097,20 @@ mod tests {
                 "expected painted glyph vertices for selected prompt text in {theme} theme"
             );
         }
+    }
+
+    #[test]
+    fn failed_settings_save_restores_shortcut_selectors() {
+        let ctx = egui::Context::default();
+        let opts = Options::parse_from(["freefall", "--bar"]);
+        let (mut app, _) = test_bar_app(&ctx, opts);
+        app.state.settings.path = None;
+        app.state.settings.windows_stop_hotkey = Some("Ctrl+Alt+S".into());
+        app.state.settings.windows_show_hotkey = Some("Ctrl+Alt+F".into());
+        app.save_settings_now(&ctx);
+        assert!(matches!(app.state.settings.status, SaveStatus::Error(_)));
+        assert!(app.state.settings.windows_stop_hotkey.is_none());
+        assert!(app.state.settings.windows_show_hotkey.is_none());
     }
 
     #[test]
