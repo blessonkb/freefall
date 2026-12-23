@@ -2,6 +2,11 @@
 
 All notable changes to Freefall are documented in this file.
 
+## [Unreleased]
+
+### Added
+- Android: **Settings → Custom instructions** saves standing instructions, such as app workflows, preferences or a reply language, and sends them to Skydive with every screen-sharing, virtual display and voice assistant session.
+
 ## [0.15.0]
 
 ### Added

@@ -312,6 +312,8 @@ Windows releases statically link the MSVC runtime (`+crt-static`), so no separat
 - **Direct APK:** Download `freefall.apk` from the [latest GitHub Release](https://github.com/colonelpanic8/freefall/releases/latest).
 - Sign in with ChatGPT device-code login, grant **Shizuku** (or configure local Portal), and allow **Display over other apps**.
 
+**Settings → Custom instructions** saves workflows, preferences or a reply language and sends them to Skydive at the start of every session: screen sharing, virtual display and voice assistant. Edits apply from the next session. The text is stored unencrypted in app settings and included in Android backups, so keep passwords out of it.
+
 #### Voice assistant on Android
 
 Follow the [Android setup checklist and ADB runbook](android/SETUP.md) for installation, Shizuku pairing, permissions, lock-screen testing and recovery after a reboot.
