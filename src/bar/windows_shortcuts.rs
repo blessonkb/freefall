@@ -6,7 +6,7 @@ const SHOW: i32 = 0x4610;
 const STOP: i32 = 0x4611;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Chord {
+struct Chord {
     modifiers: u32,
     key: u8,
 }
@@ -25,58 +25,77 @@ impl Chord {
     }
 
     fn matches(self, param: isize) -> bool {
-        let key = (param as u32 >> 16) as u16;
-        let modifiers = param as u32 & 0xffff;
-        key == u16::from(self.key) && modifiers == self.modifiers
+        param == ((isize::from(self.key) << 16) | self.modifiers as isize)
     }
+}
+
+pub(super) enum Shortcut {
+    Show,
+    Stop,
 }
 
 #[derive(Default, Debug)]
 pub(super) struct Bindings {
-    requested: [Option<String>; 2],
-    active: [Option<Chord>; 2],
+    registered: [Option<Chord>; 2],
+    errors: [Option<&'static str>; 2],
 }
 
 impl Bindings {
-    pub(super) fn refresh(
+    fn refresh(
         &mut self,
         cfg: &ConfigFile,
         mut bind: impl FnMut(i32, Option<Chord>) -> bool,
     ) -> bool {
-        let wanted = [&cfg.windows_show_hotkey, &cfg.windows_stop_hotkey];
+        let labels = [
+            cfg.windows_show_hotkey.as_deref(),
+            cfg.windows_stop_hotkey.as_deref(),
+        ];
+        let mut wanted = labels.map(|label| label.and_then(Chord::parse));
+        self.errors = [None; 2];
+        for i in 0..2 {
+            if labels[i].is_some() && wanted[i].is_none() {
+                self.errors[i] = Some("Invalid shortcut");
+            }
+        }
+        // Reserve duplicates for Stop even if Windows refuses the registration.
+        if wanted[0].is_some() && wanted[0] == wanted[1] {
+            wanted[0] = None;
+            self.errors[0] = Some("Used by Stop");
+        }
+
+        // Release changed chords first so the two actions can swap keys.
         let ids = [SHOW, STOP];
-        if self.requested.iter().eq(wanted) {
-            return false;
-        }
-        for (index, id) in ids.into_iter().enumerate() {
-            if self.active[index].take().is_some() {
-                bind(id, None);
+        for (i, id) in ids.into_iter().enumerate() {
+            if self.registered[i].is_some() && self.registered[i] != wanted[i] {
+                if bind(id, None) {
+                    self.registered[i] = None;
+                } else {
+                    // Keep ownership for cleanup, but never route the stale chord.
+                    self.errors[i] = Some("Could not release shortcut");
+                }
             }
         }
-        // A duplicate in a hand-edited config must never displace Stop.
-        for index in [1, 0] {
-            self.requested[index].clone_from(wanted[index]);
-            if let Some(chord) = wanted[index].as_deref().and_then(Chord::parse)
-                && !self.active.contains(&Some(chord))
-                && bind(ids[index], Some(chord))
+        for i in [1, 0] {
+            if let Some(chord) = wanted[i]
+                && self.registered[i].is_none()
             {
-                self.active[index] = Some(chord);
+                if bind(ids[i], Some(chord)) {
+                    self.registered[i] = Some(chord);
+                } else {
+                    self.errors[i] = Some("Unavailable");
+                }
             }
         }
-        self.failed(0) || self.failed(1)
+        self.errors.iter().any(Option::is_some)
     }
 
-    fn failed(&self, index: usize) -> bool {
-        self.requested[index].is_some() && self.active[index].is_none()
-    }
-
-    pub(super) fn action(&self, id: i32, param: isize) -> Option<BarEvent> {
-        // Reject messages queued before the shortcut changed.
-        match id {
-            SHOW if self.active[0]?.matches(param) => Some(BarEvent::Activate),
-            STOP if self.active[1]?.matches(param) => Some(BarEvent::StopShortcut),
-            _ => None,
-        }
+    pub(super) fn action(&self, id: i32, param: isize) -> Option<Shortcut> {
+        let (i, action) = match id {
+            SHOW => (0, Shortcut::Show),
+            STOP => (1, Shortcut::Stop),
+            _ => return None,
+        };
+        (self.errors[i].is_none() && self.registered[i]?.matches(param)).then_some(action)
     }
 
     pub(super) fn editor(&self, ui: &mut egui::Ui, p: &Palette, s: &mut SettingsEditor) -> bool {
@@ -107,11 +126,9 @@ impl Bindings {
                             }
                         }
                     });
-                if self.failed(index) {
-                    ui.label(RichText::new("Unavailable").color(p.amber))
-                        .on_hover_text(
-                            "Invalid shortcut or already in use. Choose another combination.",
-                        );
+                if let Some(error) = self.errors[index] {
+                    ui.label(RichText::new(error).color(p.amber))
+                        .on_hover_text("Choose another combination or use Reload to retry.");
                 }
             }
         });
@@ -125,7 +142,8 @@ impl Bindings {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
             MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey,
         };
-        // A null HWND ties registration and delivery to this winit thread.
+        // SAFETY: A null HWND ties registration and delivery to this winit thread.
+        // The bar applies settings and drops its bindings on that same thread.
         self.refresh(cfg, |id, chord| unsafe {
             match chord {
                 Some(c) => {
@@ -160,10 +178,12 @@ pub(super) fn on_message(
         builder.with_msg_hook(move |ptr| {
             // SAFETY: winit supplies a valid MSG for the duration of this callback.
             let msg = unsafe { &*ptr.cast::<MSG>() };
-            let id = msg.wParam as i32;
-            if !msg.hwnd.is_null() || msg.message != WM_HOTKEY || !matches!(id, SHOW | STOP) {
+            if !msg.hwnd.is_null() || msg.message != WM_HOTKEY {
                 return false;
             }
+            let Ok(id @ (SHOW | STOP)) = i32::try_from(msg.wParam) else {
+                return false;
+            };
             emit(&sender, &repaint, BarEvent::Hotkey(id, msg.lParam));
             true
         });
@@ -216,23 +236,114 @@ mod tests {
     }
 
     #[test]
-    fn unavailable_combinations_cannot_dispatch() {
+    fn reload_retries_only_the_conflicted_shortcut() {
         let mut bindings = Bindings::default();
         assert!(bindings.refresh(&example(), |id, _| id != STOP));
-        assert!(bindings.failed(1));
         assert!(bindings.action(STOP, message(b'S')).is_none());
-        let mut duplicate = example();
-        duplicate.windows_show_hotkey = duplicate.windows_stop_hotkey.clone();
-        assert!(bindings.refresh(&duplicate, |_, _| true));
-        assert!(bindings.failed(0));
-        assert!(!bindings.failed(1));
-        assert!(
-            Chord::parse("Ctrl+Shift+0")
-                .unwrap()
-                .matches(message(b'0') ^ 5)
-        );
-        for invalid in ["", "S", "Ctrl+Alt+ß", "Ctrl+Alt+SS", "Ctrl+Alt+!"] {
-            assert!(Chord::parse(invalid).is_none());
+        assert!(!bindings.refresh(&example(), |id, chord| {
+            assert_eq!((id, chord), (STOP, Chord::parse("Ctrl+Alt+S")));
+            true
+        }));
+        assert!(bindings.action(STOP, message(b'S')).is_some());
+        bindings.refresh(&ConfigFile::default(), |_, _| true);
+    }
+
+    #[test]
+    fn changing_show_keeps_stop_registered_and_swaps_release_both_first() {
+        let mut cfg = example();
+        let mut bindings = Bindings::default();
+        bindings.refresh(&cfg, |_, _| true);
+        cfg.windows_show_hotkey = Some("Ctrl+Alt+A".into());
+        assert!(!bindings.refresh(&cfg, |id, _| {
+            assert_eq!(id, SHOW);
+            true
+        }));
+        assert!(bindings.action(SHOW, message(b'F')).is_none());
+        assert!(bindings.action(SHOW, message(b'A')).is_some());
+
+        std::mem::swap(&mut cfg.windows_show_hotkey, &mut cfg.windows_stop_hotkey);
+        let mut released = vec![];
+        assert!(!bindings.refresh(&cfg, |id, chord| {
+            if chord.is_none() {
+                released.push(id);
+            } else {
+                assert!(released.contains(&SHOW) && released.contains(&STOP));
+            }
+            true
+        }));
+        assert!(bindings.action(STOP, message(b'S')).is_none());
+        assert!(bindings.action(STOP, message(b'A')).is_some());
+        assert!(bindings.action(SHOW, message(b'S')).is_some());
+        bindings.refresh(&ConfigFile::default(), |_, _| true);
+    }
+
+    #[test]
+    fn failed_release_disables_dispatch_and_prevents_id_reuse_until_cleanup() {
+        let mut cfg = example();
+        let mut bindings = Bindings::default();
+        bindings.refresh(&cfg, |_, _| true);
+        cfg.windows_stop_hotkey = Some("Ctrl+Alt+X".into());
+        assert!(bindings.refresh(&cfg, |id, chord| {
+            assert_eq!((id, chord), (STOP, None));
+            false
+        }));
+        assert!(bindings.action(STOP, message(b'S')).is_none());
+        assert!(bindings.action(STOP, message(b'X')).is_none());
+        assert!(bindings.action(SHOW, message(b'F')).is_some());
+        let mut released = vec![];
+        assert!(!bindings.refresh(&ConfigFile::default(), |id, chord| {
+            assert!(chord.is_none());
+            released.push(id);
+            true
+        }));
+        assert_eq!(released, [SHOW, STOP]);
+    }
+
+    #[test]
+    fn duplicate_never_falls_back_to_show_even_if_stop_is_unavailable() {
+        let mut cfg = example();
+        cfg.windows_show_hotkey = cfg.windows_stop_hotkey.clone();
+        let mut bindings = Bindings::default();
+        assert!(bindings.refresh(&cfg, |id, _| {
+            assert_eq!(id, STOP);
+            false
+        }));
+        assert!(bindings.action(SHOW, message(b'S')).is_none());
+        assert!(bindings.refresh(&cfg, |_, _| true));
+        assert_eq!(bindings.errors, [Some("Used by Stop"), None]);
+        assert!(bindings.action(STOP, message(b'S')).is_some());
+        bindings.refresh(&ConfigFile::default(), |_, _| true);
+    }
+
+    #[test]
+    fn only_exact_supported_chords_register() {
+        let mut cfg = example();
+        cfg.windows_stop_hotkey = Some("Ctrl+Shift+0".into());
+        let mut bindings = Bindings::default();
+        for invalid in [
+            "",
+            "S",
+            "Ctrl+Alt+ß",
+            "Ctrl+Alt+SS",
+            "Ctrl+Alt+!",
+            "Ctrl+Alt+s",
+            "Ctrl+Alt+S ",
+            "Alt+Ctrl+S",
+            "Ctrl+Alt+Shift+S",
+            "Ctrl++S",
+        ] {
+            cfg.windows_show_hotkey = Some(invalid.into());
+            assert!(bindings.refresh(&cfg, |id, _| {
+                assert_eq!(id, STOP);
+                true
+            }));
+            assert_eq!(bindings.errors, [Some("Invalid shortcut"), None]);
+            assert!(
+                bindings
+                    .action(STOP, (isize::from(b'0') << 16) | 6)
+                    .is_some()
+            );
+            assert!(bindings.action(STOP, message(b'0')).is_none());
         }
         bindings.refresh(&ConfigFile::default(), |_, _| true);
     }
@@ -246,6 +357,8 @@ mod tests {
             .apply_bar_event(BarEvent::Hotkey(SHOW, message(b'F')))
             .unwrap();
         assert!(show.focus && state.bar_visible && show.action.is_none());
+        assert_eq!(show.visibility, Some(true));
+        state.bar_visible = false;
         for phase in [
             ConnectionState::Connecting,
             ConnectionState::Connected,
@@ -257,6 +370,7 @@ mod tests {
                 .apply_bar_event(BarEvent::Hotkey(STOP, message(b'S')))
                 .unwrap();
             assert_eq!(effect.action, Some(BarAction::EmergencyStop));
+            assert!(!effect.focus && effect.visibility.is_none() && !state.bar_visible);
             assert_eq!(state.connection, ConnectionState::Disconnected);
         }
         state.shortcuts.refresh(&ConfigFile::default(), |_, _| true);

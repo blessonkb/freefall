@@ -1337,8 +1337,6 @@ enum BarEvent {
     Activate,
     #[cfg(any(windows, test))]
     Hotkey(i32, isize),
-    #[cfg(any(windows, test))]
-    StopShortcut,
     /// Action triggered from the desktop system tray icon or menu.
     Tray(TrayCommand),
     UpdateCheckResult {
@@ -1513,6 +1511,21 @@ impl BarState {
     /// True when the active desktop backend supports Wayland layer-shell animations.
     fn typewriter_supported(&self) -> bool {
         typewriter_supported_for(self.base_opts.mode, self.compositor) && self.layer_shell_available
+    }
+
+    #[cfg(windows)]
+    fn sync_shortcuts(&mut self) {
+        const WARNING: &str = "Global shortcut unavailable. Check Settings → General.";
+        if self.shortcuts.sync(&self.base_opts.loaded_config) {
+            if self.status_line != WARNING {
+                self.status_tone = Tone::Warning;
+                self.status_line = WARNING.into();
+                self.push_log(LogKind::Error, WARNING);
+            }
+        } else if self.status_line == WARNING {
+            self.status_line.clear();
+            self.status_tone = Tone::Info;
+        }
     }
 
     pub fn apply_saved_config(&mut self, cfg: &ConfigFile) -> BarAction {
@@ -2600,14 +2613,15 @@ impl BarState {
             }
             #[cfg(any(windows, test))]
             BarEvent::Hotkey(id, param) => {
-                let event = self.shortcuts.action(id, param)?;
-                return self.apply_bar_event(event);
-            }
-            #[cfg(any(windows, test))]
-            BarEvent::StopShortcut => {
-                return Some(TrayCommandEffect {
-                    action: Some(self.trigger_emergency_stop("Session stopped by global shortcut")),
-                    ..TrayCommandEffect::none()
+                use windows_shortcuts::Shortcut;
+                return Some(match self.shortcuts.action(id, param)? {
+                    Shortcut::Show => self.handle_activate(),
+                    Shortcut::Stop => TrayCommandEffect {
+                        action: Some(
+                            self.trigger_emergency_stop("Session stopped by global shortcut"),
+                        ),
+                        ..TrayCommandEffect::none()
+                    },
                 });
             }
             BarEvent::Activate => return Some(self.handle_activate()),
@@ -4023,6 +4037,8 @@ impl BarApp {
     ) -> Self {
         let palette = Palette::for_theme(opts.bar_theme());
         let mut state = BarState::new(opts);
+        #[cfg(windows)]
+        state.sync_shortcuts();
         #[cfg(target_os = "linux")]
         if state.compositor == Compositor::X11 {
             state.refresh_x11();
@@ -4084,6 +4100,8 @@ impl BarApp {
 
     fn apply_saved_config(&mut self, ctx: &egui::Context, cfg: &ConfigFile) {
         let action = self.state.apply_saved_config(cfg);
+        #[cfg(windows)]
+        self.state.sync_shortcuts();
         let new_palette = Palette::for_theme(self.state.base_opts.bar_theme());
         if new_palette.dark != self.palette.dark {
             self.palette = new_palette;
@@ -4096,6 +4114,15 @@ impl BarApp {
     fn save_settings_now(&mut self, ctx: &egui::Context) {
         if let Some(cfg) = self.state.settings.save_now() {
             self.apply_saved_config(ctx, &cfg);
+        } else {
+            let cfg = &self.state.base_opts.loaded_config;
+            let settings = &mut self.state.settings;
+            settings
+                .windows_show_hotkey
+                .clone_from(&cfg.windows_show_hotkey);
+            settings
+                .windows_stop_hotkey
+                .clone_from(&cfg.windows_stop_hotkey);
         }
     }
 
@@ -8428,17 +8455,6 @@ impl eframe::App for BarApp {
                 *slot = Some(ctx.clone());
             }
         }
-        #[cfg(windows)]
-        if self
-            .state
-            .shortcuts
-            .sync(&self.state.base_opts.loaded_config)
-        {
-            let message = "Global shortcut unavailable. Check Settings → General.";
-            self.state.status_tone = Tone::Warning;
-            self.state.status_line = message.into();
-            self.state.push_log(LogKind::Error, message);
-        }
         self.drain_events(ctx);
 
         if self.state.base_opts.idle_timeout.is_some()
@@ -12058,6 +12074,20 @@ mod tests {
                 "expected painted glyph vertices for selected prompt text in {theme} theme"
             );
         }
+    }
+
+    #[test]
+    fn failed_settings_save_restores_shortcut_selectors() {
+        let ctx = egui::Context::default();
+        let opts = Options::parse_from(["freefall", "--bar"]);
+        let (mut app, _) = test_bar_app(&ctx, opts);
+        app.state.settings.path = None;
+        app.state.settings.windows_stop_hotkey = Some("Ctrl+Alt+S".into());
+        app.state.settings.windows_show_hotkey = Some("Ctrl+Alt+F".into());
+        app.save_settings_now(&ctx);
+        assert!(matches!(app.state.settings.status, SaveStatus::Error(_)));
+        assert!(app.state.settings.windows_stop_hotkey.is_none());
+        assert!(app.state.settings.windows_show_hotkey.is_none());
     }
 
     #[test]
