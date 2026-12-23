@@ -2161,6 +2161,8 @@ argv = ["uname", "-sm"]
         let mut updated = ConfigFile {
             bar_theme: Some(BarTheme::Dark),
             close_to_tray: Some(true),
+            windows_show_hotkey: Some("Ctrl+Alt+F".into()),
+            windows_stop_hotkey: Some("Ctrl+Alt+S".into()),
             auto_update: Some(false),
             mic: Some(false),
             mic_device: Some("config-mic".into()),
@@ -2189,6 +2191,7 @@ argv = ["uname", "-sm"]
             ios_wda_url: None,
             ios_mjpeg_url: None,
             ios_view: None,
+            windows_action_speed: None,
             actions: Actions::default(),
         };
         updated.set_wake_config(&WakeConfig {
