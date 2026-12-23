@@ -62,12 +62,12 @@ pub const DOUBLE_ESCAPE_WINDOW: Duration = Duration::from_millis(800);
 pub const BAR_STATE_FILE_NAME: &str = "bar-state.json";
 const BAR_WIDTH_COLLAPSED: f32 = 480.0;
 const BAR_WIDTH_COMPACT: f32 = 360.0;
-// One 32 px row plus 9 px of padding above and below. Opening at the size the content needs
+// One 32 px row plus 9 px of padding and outline above and below. Opening at the size the content needs
 // avoids a first resize, which Wayland can discard before the window's first configure.
 const BAR_HEIGHT_INITIAL: f32 = 50.0;
-// How far each smoothed corner reaches along the sides of the panel.
-const PANEL_CORNER: f32 = 28.0;
-const PILL_CORNER: f32 = 22.0;
+// Half the collapsed height, so the pill has fully rounded ends. The expanded panel keeps the
+// same corners.
+const BAR_RADIUS: u8 = 25;
 const SUBTAB_HEIGHT: f32 = 28.0;
 const RESIZE_RETRY_DELAY: Duration = Duration::from_millis(200);
 const MAX_RESIZE_RETRIES: u8 = 20;
@@ -8000,40 +8000,6 @@ fn toggle_chip(
     }
 }
 
-/// A rounded rectangle whose corners ease into the sides instead of meeting them as circular
-/// arcs. Each corner is a superellipse quadrant reaching `corner` along both sides.
-fn smooth_panel(rect: egui::Rect, corner: f32, fill: Color32, border: Color32) -> egui::Shape {
-    use std::f32::consts::{FRAC_PI_2, PI};
-    const STEPS: usize = 16;
-    const EXPONENT: f32 = 2.8;
-    // Keep the 1 px outline inside the window.
-    let rect = rect.shrink(0.5);
-    let reach = corner.min(rect.width() / 2.0).min(rect.height() / 2.0);
-    // Corner centres with the angle each quadrant starts at, clockwise from the top-left.
-    let corners = [
-        (Pos2::new(rect.left() + reach, rect.top() + reach), PI),
-        (
-            Pos2::new(rect.right() - reach, rect.top() + reach),
-            PI + FRAC_PI_2,
-        ),
-        (Pos2::new(rect.right() - reach, rect.bottom() - reach), 0.0),
-        (
-            Pos2::new(rect.left() + reach, rect.bottom() - reach),
-            FRAC_PI_2,
-        ),
-    ];
-    let mut points = Vec::with_capacity(4 * (STEPS + 1));
-    for (centre, start) in corners {
-        for step in 0..=STEPS {
-            let (sin, cos) = (start + FRAC_PI_2 * step as f32 / STEPS as f32).sin_cos();
-            let x = cos.abs().powf(2.0 / EXPONENT).copysign(cos) * reach;
-            let y = sin.abs().powf(2.0 / EXPONENT).copysign(sin) * reach;
-            points.push(centre + Vec2::new(x, y));
-        }
-    }
-    egui::Shape::convex_polygon(points, fill, Stroke::new(1.0, border))
-}
-
 fn action_button(
     ui: &mut egui::Ui,
     palette: &Palette,
@@ -8539,25 +8505,21 @@ impl eframe::App for BarApp {
         }
 
         let expanded = self.state.expanded;
-        // The window is transparent; the panel is the only visible surface. It is painted by
-        // hand inside the frame because egui frames only have circular corners.
-        let panel_frame = Frame::new().inner_margin(if expanded {
-            Margin::symmetric(15, 13)
-        } else {
-            Margin::symmetric(9, 9)
-        });
+        // The window is transparent; the rounded panel is the only visible surface.
+        let panel_frame = Frame::new()
+            .fill(p.panel)
+            .stroke(Stroke::new(1.0, p.border))
+            .corner_radius(CornerRadius::same(BAR_RADIUS))
+            .inner_margin(if expanded {
+                Margin::symmetric(14, 12)
+            } else {
+                Margin::symmetric(8, 8)
+            });
         let chrome_height = panel_frame.total_margin().sum().y;
 
         let content_height = egui::CentralPanel::default()
             .frame(panel_frame)
             .show(ui, |ui| {
-                let corner = if expanded { PANEL_CORNER } else { PILL_CORNER };
-                ui.ctx().layer_painter(ui.layer_id()).add(smooth_panel(
-                    ctx.viewport_rect(),
-                    corner,
-                    p.panel,
-                    p.border,
-                ));
                 // The panel's own min_rect already spans the window, so measure a
                 // nested scope or the bar could never shrink.
                 ui.scope(|ui| {
