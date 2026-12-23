@@ -388,11 +388,34 @@ struct Parts {
     data: Vec<u8>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Deletion {
+    fingerprint: [u8; 32],
+    index: usize,
+}
+
+#[derive(Clone)]
 pub(crate) struct Listing {
     pub fingerprint: [u8; 32],
     pub pending: bool,
     pub rows: Vec<(&'static str, String)>,
+}
+
+impl Listing {
+    pub(crate) fn deletion(&self, index: usize) -> Deletion {
+        Deletion {
+            fingerprint: self.fingerprint,
+            index,
+        }
+    }
+}
+
+impl std::fmt::Debug for Listing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Listing")
+            .field("rows", &self.rows.len())
+            .finish_non_exhaustive()
+    }
 }
 
 fn caption(row: &Value) -> String {
@@ -401,12 +424,13 @@ fn caption(row: &Value) -> String {
         .find_map(|k| row[k].as_str().filter(|s| !s.trim().is_empty()))
         .unwrap_or("No plain text preview")
         .chars()
+        .map(|ch| if ch.is_whitespace() { ' ' } else { ch })
         .filter(|ch| !ch.is_control())
         .take(256)
         .collect()
 }
 
-fn listing_for(dir: &Path, key: &str, delete: Option<([u8; 32], usize)>) -> Result<Listing> {
+pub(crate) fn listing_for(dir: &Path, key: &str, delete: Option<Deletion>) -> Result<Listing> {
     let (_lock, path) = Store::lock_path(dir, key)?;
     let mut archive = Store::read(&path)?;
     // Bind the selected row to the exact archive and namespace shown to the user.
@@ -419,9 +443,10 @@ fn listing_for(dir: &Path, key: &str, delete: Option<([u8; 32], usize)>) -> Resu
             .into())
     };
     let pending = archive.has_pending_task();
-    if let Some((expected, index)) = delete {
+    if let Some(delete) = delete {
+        let index = delete.index;
         ensure!(
-            !pending && fingerprint(&archive)? == expected,
+            !pending && fingerprint(&archive)? == delete.fingerprint,
             "History changed"
         );
         let tasks = archive.tasks.len();
@@ -459,17 +484,6 @@ fn listing_for(dir: &Path, key: &str, delete: Option<([u8; 32], usize)>) -> Resu
             .chain(archive.items.values().map(|v| ("Item", caption(v))))
             .collect(),
     })
-}
-
-pub(crate) async fn browse(
-    accounts: crate::auth::Accounts,
-    sandbox: bool,
-    delete: Option<([u8; 32], usize)>,
-) -> Result<Listing> {
-    let creds = crate::auth::resolve_for(&accounts).await?;
-    let key = creds.task_memory_key(sandbox)?;
-    let dir = crate::protocol::memory_directory()?;
-    tokio::task::spawn_blocking(move || listing_for(&dir, &key, delete)).await?
 }
 
 // Closing the parent descriptor alone may leave a Unix open-file-description
@@ -942,18 +956,20 @@ mod tests {
     #[test]
     fn local_deletion_rechecks_identity_and_preserves_other_records_on_reconnect() -> Result<()> {
         let (_root, dir) = store_dir()?;
-        for key in ["a", "b"] {
-            let mut store = Store::open(&dir, key)?;
+        {
+            let mut store = Store::open(&dir, "a")?;
             let mut event = first();
             event["update"]["upsert_tasks"][0]["state"] = json!("done");
             event["update"]["upsert_items"][0]["task_id"] = json!(7);
             store.handle(&event)?;
-            assert!(listing_for(&dir, key, None).is_err());
+            assert!(listing_for(&dir, "a", None).is_err());
+            // Even byte-identical archives must not share confirmations.
+            Store::save(&dir.join("b.json"), &store.archive)?;
         }
         let before = listing_for(&dir, "a", None)?;
         assert_eq!(before.rows[0].1, "test");
         assert_eq!(before.rows[1].1, "No plain text preview");
-        let remove = Some((before.fingerprint, 0));
+        let remove = Some(before.deletion(0));
         assert!(listing_for(&dir, "b", remove).is_err());
         let now = listing_for(&dir, "a", remove)?;
         assert_eq!(now.rows, [("Item", "visible".to_owned())]);
@@ -966,12 +982,13 @@ mod tests {
             assert_eq!(offer["state_snapshot"]["tasks"], json!([]));
             assert_eq!(offer["state_snapshot"]["files"], json!([]));
             assert_eq!(offer["state_snapshot"]["revision"], 1);
+            assert_eq!(offer["state_snapshot"]["next_task_id"], 8);
             let page = unpack(&store.handle(&request(1, 0))?, 1, 0)?;
             assert_eq!(page.len(), 1);
             assert_eq!(page[0]["text"], "visible");
         }
         assert!(
-            listing_for(&dir, "a", Some((now.fingerprint, 0)))?
+            listing_for(&dir, "a", Some(now.deletion(0)))?
                 .rows
                 .is_empty()
         );
@@ -980,12 +997,48 @@ mod tests {
     }
 
     #[test]
+    fn session_write_between_preview_and_delete_invalidates_row_indices() -> Result<()> {
+        let (_root, dir) = store_dir()?;
+        let mut event = first();
+        event["update"]["upsert_tasks"][0]["state"] = json!("done");
+        Store::open(&dir, "a")?.handle(&event)?;
+        let before = listing_for(&dir, "a", None)?;
+        let delete = Some(before.deletion(2));
+        let mut writer = Store::open(&dir, "a")?;
+        assert!(listing_for(&dir, "a", delete).is_err());
+        writer.commit(&json!({
+            "base_revision": 1, "update_id": "b",
+            "upsert_items": [{"id":"0", "text":"inserted before selection"}]
+        }))?;
+        let path = writer.path.clone();
+        drop(writer);
+        let bytes = fs::read(&path)?;
+        assert!(listing_for(&dir, "a", delete).is_err());
+        assert_eq!(fs::read(&path)?, bytes);
+        let after = listing_for(&dir, "a", None)?;
+        assert_eq!(after.rows[3].1, "visible");
+        let updated = listing_for(&dir, "a", Some(after.deletion(3)))?;
+        assert_eq!(updated.rows, after.rows[..3]);
+        Ok(())
+    }
+
+    #[test]
+    fn previews_bound_unicode_and_leave_sealed_fields_opaque() {
+        let row = json!({"text": format!("one\ntwo\t{}", "界".repeat(300)), "ciphertext":"secret"});
+        assert_eq!(caption(&row), format!("one two {}", "界".repeat(248)));
+        assert_eq!(
+            caption(&json!({"ciphertext":"secret"})),
+            "No plain text preview"
+        );
+    }
+
+    #[test]
     fn pending_history_is_read_only() -> Result<()> {
         let (_root, dir) = store_dir()?;
         Store::open(&dir, "a")?.handle(&first())?;
         let view = listing_for(&dir, "a", None)?;
         assert!(view.pending);
-        assert!(listing_for(&dir, "a", Some((view.fingerprint, 0))).is_err());
+        assert!(listing_for(&dir, "a", Some(view.deletion(0))).is_err());
         Ok(())
     }
 
@@ -1235,11 +1288,18 @@ mod tests {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
         assert!(Store::open(&dir, "priv").is_err());
 
+        let mut event = first();
+        event["update"]["upsert_tasks"][0]["state"] = json!("done");
+        Store::open(&dir, "link")?.handle(&event)?;
+        let view = listing_for(&dir, "link", None)?;
         let target = dir.join("target.json");
-        fs::write(&target, b"{}")?;
-        fs::set_permissions(&target, fs::Permissions::from_mode(0o600))?;
+        fs::rename(dir.join("link.json"), &target)?;
+        let bytes = fs::read(&target)?;
         symlink(&target, dir.join("link.json"))?;
         assert!(Store::open(&dir, "link").is_err());
+        assert!(listing_for(&dir, "link", Some(view.deletion(0))).is_err());
+        assert!(dir.join("link.json").is_symlink());
+        assert_eq!(fs::read(target)?, bytes);
 
         let loose = root.path().join("loose");
         fs::create_dir(&loose)?;

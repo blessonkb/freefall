@@ -571,7 +571,7 @@ impl DiagnosticsState {
 #[derive(Clone, Debug, PartialEq)]
 pub enum BarAction {
     BarInput,
-    BrowseMemory(uuid::Uuid, Option<([u8; 32], usize)>),
+    BrowseMemory(uuid::Uuid, Option<crate::task_memory::Deletion>),
     Connect {
         prompt: Option<String>,
         mic: bool,
@@ -1961,6 +1961,7 @@ impl BarState {
     }
 
     pub fn start_sign_in(&mut self, method: SignInMethod) -> BarAction {
+        self.history.close();
         self.sign_in = SignInUiState::Starting;
         self.status_line = "Starting ChatGPT sign-in…".into();
         self.status_tone = Tone::Info;
@@ -1982,6 +1983,7 @@ impl BarState {
     }
 
     pub fn sign_out(&mut self) -> BarAction {
+        self.history.close();
         self.sign_in = SignInUiState::Idle;
         if !self.is_active() {
             self.status_line = "Signing out…".into();
@@ -2040,9 +2042,10 @@ impl BarState {
     }
 
     pub fn connect_action(&mut self) -> Option<BarAction> {
-        if self.is_active() {
+        if self.is_active() || self.history.busy() {
             return None;
         }
+        self.history.close();
         let draft = self.prompt_draft.trim().to_owned();
         let prompt = if draft.is_empty() {
             None
@@ -2374,6 +2377,7 @@ impl BarState {
         match cmd {
             TrayCommand::ToggleVisible => {
                 if self.bar_visible {
+                    self.history.close();
                     self.bar_visible = false;
                     TrayCommandEffect {
                         visibility: Some(false),
@@ -2385,6 +2389,7 @@ impl BarState {
             }
             TrayCommand::ShowBar => self.handle_activate(),
             TrayCommand::HideBar => {
+                self.history.close();
                 self.bar_visible = false;
                 TrayCommandEffect {
                     visibility: Some(false),
@@ -2418,6 +2423,7 @@ impl BarState {
                     | UpdateUiState::Installing { .. } => None,
                     _ => {
                         self.settings.tab = SettingsTab::General;
+                        self.history.close();
                         self.pane = Some(BarPane::Settings);
                         self.request_update_check(true)
                     }
@@ -2445,10 +2451,10 @@ impl BarState {
                 | BarEvent::Session(SessionEvent::State(_))
         ) || matches!(&event, BarEvent::AuthStatus(status) if status != &self.auth_status)
         {
-            self.history = history::Browser::default();
+            self.history.close();
         }
         match event {
-            BarEvent::Memory(id, result) => self.history.finish(id, result),
+            BarEvent::Memory(id, result) => self.finish_history(id, result),
             BarEvent::Session(ev) => self.apply_event(ev),
             BarEvent::WakeStatus { listening, text } => {
                 self.wake_ready = listening;
@@ -3024,6 +3030,7 @@ fn spawn_driver(
     runtime.spawn(async move {
         let mut active: Option<ActiveSession> = None;
         let mut active_sign_in: Option<ActiveSignIn> = None;
+        let mut history = None;
         let mut auth_probe: Option<tokio::task::JoinHandle<()>> =
             Some(spawn_auth_probe(&base_opts.accounts, &events, &repaint));
         let mut preview: Option<PreviewOverlay> = None;
@@ -3075,6 +3082,10 @@ fn spawn_driver(
             }
 
             tokio::select! {
+                event = history::completed(&mut history) => {
+                    history = None;
+                    emit(&events, &repaint, event);
+                }
                 () = &mut update_timer, if auto_update_enabled => {
                     update_timer
                         .as_mut()
@@ -3163,7 +3174,7 @@ fn spawn_driver(
                             emit(&events, &repaint, BarEvent::WakeError(err));
                         }
                         WakeEvent::Triggered(det) => match det.kind {
-                            WakeKind::Start if active.is_none() => {
+                            WakeKind::Start if active.is_none() && history.is_none() => {
                                 drop_preview(&mut preview).await;
                                 if wake_cfg.chimes {
                                     play_chime(Chime::Wake, base_opts.speaker_device());
@@ -3262,18 +3273,18 @@ fn spawn_driver(
                                 w.set_phase(WakePhase::Standby);
                             }
                         }
-                        BarAction::BrowseMemory(id,delete) => {
-                            let accounts = base_opts.accounts.clone();
-                            let sandbox = base_opts.mode == Mode::Sandbox;
-                            let events = events.clone();
-                            let repaint = repaint.clone();
-                            if active.is_some() || active_sign_in.is_some() {
-                                emit(&events,&repaint,BarEvent::Memory(id,None));
+                        BarAction::BrowseMemory(id, delete) => {
+                            if active.is_some() || history.is_some()
+                                || active_sign_in.as_ref().is_some_and(|s| !s.task.is_finished())
+                            {
+                                emit(&events, &repaint, BarEvent::Memory(id, None));
                             } else {
-                                tokio::spawn(async move {
-                                    let listing = crate::task_memory::browse(accounts,sandbox,delete).await.ok();
-                                    emit(&events,&repaint,BarEvent::Memory(id,listing));
-                                });
+                                let accounts = base_opts.accounts.clone();
+                                let sandbox = base_opts.mode == Mode::Sandbox;
+                                let task = tokio::spawn(crate::protocol::browse_task_memory(
+                                    accounts, sandbox, delete,
+                                ));
+                                history = Some((id, task));
                             }
                         }
                         BarAction::BarInput => {
@@ -4122,6 +4133,7 @@ impl BarApp {
 
     fn hide_to_tray(&mut self, ctx: &egui::Context) {
         self.flush_settings(ctx);
+        self.state.history.close();
         self.state.bar_visible = false;
         ctx.send_viewport_cmd(ViewportCommand::Visible(false));
         self.sync_tray();
@@ -4243,6 +4255,7 @@ impl BarApp {
         });
         if toggle.clicked() {
             if expanded {
+                self.state.history.close();
                 self.flush_settings(ctx);
             }
             self.state.expanded = !expanded;
@@ -4344,7 +4357,7 @@ impl BarApp {
     fn set_pane(&mut self, ctx: &egui::Context, pane: Option<BarPane>) {
         if self.state.pane != pane {
             self.flush_settings(ctx);
-            self.state.history = history::Browser::default();
+            self.state.history.close();
             self.state.pane = pane;
         }
         ctx.request_repaint();
@@ -5388,14 +5401,14 @@ impl BarApp {
         let mut promote_clicked = false;
         let mut save_task_memory = None;
         if !self.state.base_opts.mode.is_mobile()
-            && !self.state.is_active()
+            && self.state.connection == ConnectionState::Disconnected
             && !self.state.sign_in.is_in_progress()
         {
             if self.history_ui(ui) {
                 return;
             }
         } else {
-            self.state.history = history::Browser::default();
+            self.state.history.close();
         }
 
         Frame::new()
@@ -8218,6 +8231,16 @@ fn primary_session_button(ui: &mut egui::Ui, p: &Palette, state: &BarState) -> e
         if state.sign_in.is_in_progress() {
             return round_button(ui, p.secondary_tint(), Lead::Spinner, "Cancel")
                 .on_hover_text("Cancel ChatGPT sign-in");
+        }
+        if state.history.busy() {
+            return round_button_enabled(
+                ui,
+                p.secondary_tint(),
+                Lead::Spinner,
+                false,
+                "Local history",
+            )
+            .on_disabled_hover_text("Wait for local history before connecting");
         }
         if state.needs_sign_in() {
             return button(
