@@ -1358,6 +1358,14 @@ pub enum BarPane {
     Settings,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ActionControl {
+    Running,
+    Pausing,
+    Paused,
+    Resuming,
+}
+
 /// Pure, UI-independent state machine for the floating control bar.
 #[derive(Debug)]
 pub struct BarState {
@@ -1386,7 +1394,7 @@ pub struct BarState {
     #[cfg(target_os = "linux")]
     outputs: Vec<crate::backend::x11::Output>,
     pub windows_monitors: Vec<WindowsMonitorInfo>,
-    actions_paused: bool,
+    action_control: ActionControl,
     pub status_line: String,
     pub status_tone: Tone,
     pub pane: Option<BarPane>,
@@ -1453,7 +1461,7 @@ impl BarState {
             #[cfg(target_os = "linux")]
             outputs: Vec::new(),
             windows_monitors: Vec::new(),
-            actions_paused: false,
+            action_control: ActionControl::Running,
             status_line,
             status_tone: Tone::Info,
             pane: None,
@@ -1944,7 +1952,7 @@ impl BarState {
     fn on_session_disconnected(&mut self, was_active: bool) {
         self.live_planner = None;
         self.planner_status = None;
-        self.actions_paused = false;
+        self.action_control = ActionControl::Running;
         self.applied_session_context = None;
         if was_active && self.clear_context_on_disconnect && !self.session_context.is_empty() {
             self.session_context.clear();
@@ -2136,6 +2144,24 @@ impl BarState {
         }
     }
 
+    fn toggle_actions(&mut self) -> Option<BarAction> {
+        if !self.base_opts.can_pause_actions() || self.connection != ConnectionState::Connected {
+            return None;
+        }
+        let pause = match self.action_control {
+            ActionControl::Running => true,
+            ActionControl::Paused => false,
+            _ => return None,
+        };
+        self.action_control = if pause {
+            self.pending_confirm = None;
+            ActionControl::Pausing
+        } else {
+            ActionControl::Resuming
+        };
+        Some(BarAction::PauseActions(pause))
+    }
+
     pub fn trigger_emergency_stop(&mut self, reason: &str) -> BarAction {
         self.mark_stopped(reason, Tone::Warning);
         BarAction::EmergencyStop
@@ -2217,6 +2243,11 @@ impl BarState {
                 }
             }
             SessionEvent::ConfirmPrompt(prompt) => match prompt {
+                Some(_)
+                    if matches!(
+                        self.action_control,
+                        ActionControl::Pausing | ActionControl::Paused
+                    ) => {}
                 Some(req) => {
                     let log_msg = match &req.detail {
                         Some(detail) => format!("Confirmation requested: {} — {detail}", req.title),
@@ -2289,7 +2320,11 @@ impl BarState {
                 }
             }
             SessionEvent::ActionsPaused(paused) => {
-                self.actions_paused = paused && self.connection == ConnectionState::Connected;
+                self.action_control = match (self.action_control, paused) {
+                    (ActionControl::Pausing, true) => ActionControl::Paused,
+                    (ActionControl::Resuming, false) => ActionControl::Running,
+                    (current, _) => current,
+                };
             }
             SessionEvent::Cleared => {
                 self.push_log(LogKind::Status, "Overlay cleared");
@@ -3316,8 +3351,12 @@ fn spawn_driver(
                             }
                         }
                         BarAction::PauseActions(paused) => {
-                            if let Some(session) = &active {
-                                let _ = session.control.send(ControlCommand::PauseActions(paused)).await;
+                            if let Some(session) = &active
+                                && session.control.send(ControlCommand::PauseActions(paused)).await.is_err()
+                            {
+                                emit_session(&events, &repaint, SessionEvent::Log(
+                                    "Session closed before the action control changed".into(),
+                                ));
                             }
                         }
                         BarAction::SetMic(enabled) => {
@@ -4441,20 +4480,26 @@ impl BarApp {
 
     fn pause_controls(&mut self, ui: &mut egui::Ui, expanded: bool) {
         if self.state.connection != ConnectionState::Connected
-            || self.state.base_opts.mode != Mode::Windows
-            || (!expanded && !self.state.actions_paused)
+            || !self.state.base_opts.can_pause_actions()
         {
             return;
         }
-        let paused = self.state.actions_paused;
+        let (label, enabled) = match self.state.action_control {
+            ActionControl::Running if !expanded => return,
+            ActionControl::Running => ("Pause actions", true),
+            ActionControl::Pausing => ("Pausing…", false),
+            ActionControl::Paused => ("Resume actions", true),
+            ActionControl::Resuming => ("Resuming…", false),
+        };
         ui.horizontal_wrapped(|ui| {
-            let label = if paused { "Resume actions" } else { "Pause actions" };
-            if ui.button(label)
-                .on_hover_text("Finish the current action and skip new commands until resumed. Stop disconnects the session.")
-                .clicked() {
-                self.dispatch(BarAction::PauseActions(!paused));
+            if ui.add_enabled(enabled, egui::Button::new(label))
+                .on_hover_text("Pause lets the current action finish and denies pending approval. Resume accepts only new actions.")
+                .clicked()
+                && let Some(action) = self.state.toggle_actions()
+            {
+                self.dispatch(action);
             }
-            if paused {
+            if self.state.action_control == ActionControl::Paused {
                 ui.label(RichText::new("Actions paused").color(self.palette.amber));
             }
             ui.label("Sharing stays on. Usage may continue.");
@@ -9226,19 +9271,41 @@ mod tests {
     }
 
     #[test]
-    fn pause_is_scoped_to_the_current_connection() {
-        let mut state = BarState::new(Options::parse_from(["freefall", "--bar"]));
+    fn pause_is_scoped_to_the_current_windows_connection() {
+        for mode in ["linux", "ios", "android", "sandbox"] {
+            let mut state =
+                BarState::new(Options::parse_from(["freefall", "--mode", mode, "--bar"]));
+            state.apply_event(SessionEvent::State(ConnectionState::Connected));
+            assert_eq!(state.toggle_actions(), None);
+        }
+        let mut state = BarState::new(Options::parse_from([
+            "freefall", "--mode", "windows", "--bar",
+        ]));
+        assert_eq!(state.toggle_actions(), None);
         state.apply_event(SessionEvent::State(ConnectionState::Connected));
+        let prompt =
+            ConfirmRequest::from_command("confirm", &serde_json::json!({"title":"Continue?"}));
+        state.apply_event(SessionEvent::ConfirmPrompt(Some(prompt.clone())));
+        assert_eq!(state.toggle_actions(), Some(BarAction::PauseActions(true)));
+        assert_eq!(state.action_control, ActionControl::Pausing);
+        assert!(state.respond_confirm(true).is_none());
+        state.apply_event(SessionEvent::ConfirmPrompt(Some(prompt)));
+        assert!(state.pending_confirm.is_none());
+        assert_eq!(state.toggle_actions(), None);
         state.apply_event(SessionEvent::ActionsPaused(true));
-        assert!(state.actions_paused);
+        assert_eq!(state.action_control, ActionControl::Paused);
         assert_eq!(state.connection, ConnectionState::Connected);
+        assert_eq!(state.toggle_actions(), Some(BarAction::PauseActions(false)));
+        assert_eq!(state.toggle_actions(), None);
+        state.apply_event(SessionEvent::ActionsPaused(false));
+        assert_eq!(state.toggle_actions(), Some(BarAction::PauseActions(true)));
         assert_eq!(
             state.trigger_emergency_stop("Stop"),
             BarAction::EmergencyStop
         );
-        assert!(!state.actions_paused);
+        state.apply_event(SessionEvent::State(ConnectionState::Connected));
         state.apply_event(SessionEvent::ActionsPaused(true));
-        assert!(!state.actions_paused);
+        assert_eq!(state.action_control, ActionControl::Running);
     }
 
     #[test]
