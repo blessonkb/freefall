@@ -7,6 +7,9 @@ All notable changes to Freefall are documented in this file.
 ### Added
 - Android: **Settings → Custom instructions** saves standing instructions, such as app workflows, preferences or a reply language, and sends them to Skydive with every screen-sharing, virtual display and voice assistant session.
 
+### Fixed
+- The Windows control bar no longer shows black wedges outside its rounded corners when collapsed or expanded.
+
 ## [0.15.0]
 
 ### Added
