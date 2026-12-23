@@ -5,6 +5,7 @@ All notable changes to Freefall are documented in this file.
 ## [Unreleased]
 
 ### Fixed
+- The Windows control bar no longer shows black wedges outside its rounded corners when collapsed or expanded.
 - Sharing the full workspace on KDE Plasma with several monitors no longer sends every pointer move and click to one monitor. `libei` input now follows the monitor layout. When it cannot tell where the shared area is, such as a KDE rectangular region across several monitors, `--portal-input auto` uses RemoteDesktop D-Bus input instead.
 
 ## [0.15.0]
