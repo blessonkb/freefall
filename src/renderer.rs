@@ -48,8 +48,6 @@ impl StatusKind {
     }
 }
 pub(crate) enum Request {
-    #[cfg(windows)]
-    Dismiss(u64, crate::ink::dismiss::Target),
     Apply(Value, oneshot::Sender<Result<Applied>>),
     Status(String, StatusKind, oneshot::Sender<Result<()>>),
     Visible(bool, oneshot::Sender<Result<()>>),
@@ -94,8 +92,6 @@ impl Renderer {
                 let mut sandbox = Sandbox::new(demo);
                 while let Some(request) = requests.blocking_recv() {
                     match request {
-                        #[cfg(windows)]
-                        Request::Dismiss(..) => {}
                         Request::Apply(cmd, reply) => {
                             let _ = reply.send(sandbox.execute(&cmd));
                         }
@@ -205,14 +201,9 @@ impl Renderer {
 
     #[cfg(target_os = "linux")]
     fn fan_out(children: Vec<Self>) -> Self {
-        let (renderer, requests) = Self::channel();
-        Self::forward(children, requests);
-        renderer
-    }
-
-    #[cfg(any(target_os = "linux", windows))]
-    fn forward(children: Vec<Self>, mut requests: mpsc::Receiver<Request>) {
         use futures_util::future::{select_all, try_join_all};
+
+        let (renderer, mut requests) = Self::channel();
         tokio::spawn(async move {
             loop {
                 let request = tokio::select! {
@@ -221,12 +212,6 @@ impl Renderer {
                 };
                 let Some(request) = request else { break };
                 match request {
-                    #[cfg(windows)]
-                    Request::Dismiss(revision, target) => {
-                        for child in &children {
-                            let _ = child.send.send(Request::Dismiss(revision, target)).await;
-                        }
-                    }
                     Request::Apply(cmd, reply) => {
                         let results = try_join_all(children.iter().map(|c| c.apply(&cmd))).await;
                         let _ = reply.send(results.map(|mut all| all.swap_remove(0)));
@@ -271,6 +256,7 @@ impl Renderer {
                 }
             }
         });
+        renderer
     }
 
     #[cfg(target_os = "linux")]
@@ -353,21 +339,18 @@ impl Renderer {
     }
 
     #[cfg(windows)]
-    async fn windows_child(
-        screen: Screen,
-        target: WinOverlayTarget,
-        parent: mpsc::WeakSender<Request>,
-    ) -> Result<Self> {
+    pub async fn windows_outputs(screen: Screen, targets: Vec<WinOverlayTarget>) -> Result<Self> {
+        anyhow::ensure!(!targets.is_empty(), "No Windows monitors to share");
         let (renderer, requests) = Self::channel();
         let (started, ready) = oneshot::channel();
         let runtime = Handle::current();
         thread::Builder::new()
             .name("overlay".into())
             .spawn(
-                move || match crate::overlay::WinOverlay::open(screen, target) {
+                move || match crate::overlay::WinOverlay::open(screen, targets) {
                     Ok(overlay) => {
                         if started.send(Ok(())).is_ok()
-                            && let Err(e) = overlay.run(&runtime, requests, parent)
+                            && let Err(e) = overlay.run(&runtime, requests)
                         {
                             eprintln!("[OVERLAY] {e:#}");
                         }
@@ -380,29 +363,6 @@ impl Renderer {
         timeout(Duration::from_secs(4), ready)
             .await
             .context("Windows overlay startup timed out")???;
-        Ok(renderer)
-    }
-
-    /// One topmost layered window per Windows monitor, each rendering its slice of the shared video.
-    #[cfg(windows)]
-    pub async fn windows_outputs(screen: Screen, targets: Vec<WinOverlayTarget>) -> Result<Self> {
-        anyhow::ensure!(!targets.is_empty(), "No Windows monitors to share");
-        // Route local dismissals through the same FIFO as incoming drawings.
-        // A weak reference lets dropping the renderer close every overlay.
-        let (renderer, requests) = Self::channel();
-        let mut children = Vec::with_capacity(targets.len());
-        for target in targets {
-            let label = target
-                .device_name
-                .clone()
-                .unwrap_or_else(|| format!("{:?}", target.rect));
-            children.push(
-                Self::windows_child(screen, target, renderer.send.downgrade())
-                    .await
-                    .with_context(|| format!("Windows overlay on {label}"))?,
-            );
-        }
-        Self::forward(children, requests);
         Ok(renderer)
     }
 

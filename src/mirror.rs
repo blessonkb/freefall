@@ -208,8 +208,6 @@ fn apply_text_reply(cmd: &Value) -> Result<Applied> {
 fn reject(request: Request) {
     let error = || anyhow::anyhow!("Not supported for a phone");
     match request {
-        #[cfg(windows)]
-        Request::Dismiss(..) => {}
         Request::Apply(_, reply) => drop(reply.send(Err(error()))),
         Request::Status(_, _, reply) | Request::Visible(_, reply) | Request::Reset(reply) => {
             drop(reply.send(Err(error())))

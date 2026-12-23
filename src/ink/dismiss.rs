@@ -1,4 +1,4 @@
-//! Hit testing uses the actual paint order and erasures, in video space.
+//! Hit testing uses the actual paint order and erasures, at the output pixel.
 //! The status layer and flattened history never become interactive.
 use super::*;
 
@@ -9,6 +9,10 @@ pub(crate) enum Target {
 }
 
 impl Ink {
+    pub(crate) fn has_targets(&self) -> bool {
+        !self.items.is_empty() || !self.shapes.is_empty()
+    }
+
     pub(crate) fn hit(
         &self,
         point: (i32, i32),
@@ -19,29 +23,33 @@ impl Ink {
         if x < 0 || y < 0 || x as u32 >= size.0 || y as u32 >= size.1 {
             return None;
         }
-        let view = view.unwrap_or(View {
-            x: 0.,
-            y: 0.,
-            width: self.width as f32,
-            height: self.height as f32,
-            status: false,
-        });
-        let x = view.x + (x as f32 + 0.5) * view.width / size.0 as f32;
-        let y = view.y + (y as f32 + 0.5) * view.height / size.1 as f32;
-        let probe = Rect::from_xywh(x - 2.5, y - 2.5, 5., 5.)?;
-        let offset = Transform::from_translate(-probe.left(), -probe.top());
-        let mut sample = Pixmap::new(5, 5)?;
+        let (view, scale) = self.view_transform(size.0 as i32, size.1 as i32, view);
+        let offset = scale.post_translate(-x as f32, -y as f32);
+        let probe = Rect::from_xywh(0., 0., 1., 1.)?;
+        let mut sample = Pixmap::new(1, 1)?;
+        if view.status && self.status.is_some() {
+            self.paint_status(&mut sample, -x, -y, size.0 as i32).ok()?;
+            if !empty(&sample) {
+                return None;
+            }
+        }
         for (index, item) in self.items.iter().enumerate().rev() {
             let bounds = match item {
                 InkItem::Pen(stroke) => stroke.bounds,
                 InkItem::Card(card) => card.bounds(),
             };
-            if bounds.intersect(&probe).is_some() {
+            if bounds.transform(offset)?.intersect(&probe).is_some() {
                 item.paint(&mut sample, offset, self.width, self.height, None)
                     .ok()?;
                 if !empty(&sample) {
                     return Some(Target::Item(index));
                 }
+            }
+        }
+        if let Some(base) = &self.base_raster {
+            draw_raster(&mut sample, base, offset);
+            if !empty(&sample) {
+                return None;
             }
         }
         for (index, shape) in self.shapes.iter().enumerate().rev() {
@@ -57,13 +65,15 @@ impl Ink {
         match target {
             Target::Item(index) if index < self.items.len() => {
                 self.items.remove(index);
+                if index == self.items.len() {
+                    self.can_stack = false;
+                }
             }
             Target::Shape(index) if index < self.shapes.len() => {
                 self.shapes.remove(index);
             }
             _ => return false,
         }
-        self.can_stack = false;
         true
     }
 }
@@ -72,6 +82,55 @@ impl Ink {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn adjacent_stroke_does_not_steal_the_pixel_under_the_pointer() -> Result<()> {
+        let mut ink = Ink::new(100, 100);
+        for y in [50, 52] {
+            ink.apply(&json!({"type":"pen","size":2,"points":[[10,y],[90,y]]}))?;
+        }
+        assert_eq!(ink.hit((50, 50), (100, 100), None), Some(Target::Item(0)));
+        assert_eq!(ink.hit((50, 51), (100, 100), None), Some(Target::Item(1)));
+        assert_eq!(ink.hit((50, 53), (100, 100), None), None);
+        Ok(())
+    }
+
+    #[test]
+    fn flattened_ink_and_status_block_hits_on_layers_behind_them() -> Result<()> {
+        let mut ink = Ink::new(400, 200);
+        ink.set_status("Busy".into(), Tone::Info);
+        assert!(!ink.has_targets());
+        ink.apply(&json!({"type":"drawing.fill","x":100,"y":10,"width":200,"height":150}))?;
+        assert!(ink.has_targets());
+        assert_eq!(ink.hit((200, 40), (400, 200), None), None);
+        ink.set_status(String::new(), Tone::Info);
+        assert_eq!(ink.hit((200, 40), (400, 200), None), Some(Target::Shape(0)));
+        ink.apply(&json!({"type":"pen","points":[[150,100],[250,100]]}))?;
+        for _ in 0..MAX_VECTOR_ITEMS {
+            ink.apply(&json!({"type":"pen","points":[[10,10],[20,20]]}))?;
+        }
+        assert!(ink.base_raster.is_some());
+        assert_eq!(ink.hit((200, 100), (400, 200), None), None);
+        assert_eq!(
+            ink.hit((200, 110), (400, 200), None),
+            Some(Target::Shape(0))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn local_dismissal_preserves_relative_positions_and_unrelated_reply_stacking() -> Result<()> {
+        let mut ink = Ink::new(640, 360);
+        ink.apply(&json!({"type":"pen","points":[[10,10],[50,50]]}))?;
+        ink.apply(&json!({"type":"text1","points":[[120,130]],"text":"First line"}))?;
+        assert!(ink.dismiss(Target::Item(0)));
+        ink.apply(&json!({"type":"text1","points":[[120,165]],"text":"Second line"}))?;
+        assert_eq!(ink.items.len(), 1);
+        assert!(ink.dismiss(Target::Item(0)));
+        ink.apply(&json!({"type":"pen","points":[["+10","+10"],["+20","+20"]]}))?;
+        assert_eq!(ink.hit((70, 70), (640, 360), None), Some(Target::Item(0)));
+        Ok(())
+    }
 
     #[test]
     fn topmost_hit_maps_from_a_scaled_monitor_and_preserves_the_layer_below() -> Result<()> {
