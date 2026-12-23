@@ -54,6 +54,8 @@ use crate::{
 mod accounts;
 mod planner;
 #[cfg(any(windows, test))]
+mod windows_corners;
+#[cfg(any(windows, test))]
 mod windows_drag;
 #[cfg(target_os = "linux")]
 mod x11;
@@ -3977,6 +3979,8 @@ struct BarApp {
     last_bar_input: Option<Instant>,
     #[cfg(windows)]
     windows_drag: windows_drag::WindowsDragController,
+    #[cfg(windows)]
+    windows_region: windows_corners::BarRegion,
 }
 
 impl BarApp {
@@ -4035,6 +4039,8 @@ impl BarApp {
             last_bar_input: None,
             #[cfg(windows)]
             windows_drag: windows_drag::WindowsDragController::default(),
+            #[cfg(windows)]
+            windows_region: windows_corners::BarRegion::default(),
         }
     }
 
@@ -8384,8 +8390,17 @@ fn configure_visuals(ctx: &egui::Context, p: &Palette) {
     });
 }
 
+fn panel_radius(expanded: bool) -> u8 {
+    if expanded { PANEL_RADIUS } else { PILL_RADIUS }
+}
+
 impl eframe::App for BarApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        // Blend the antialiased edge inside the region against the panel stroke.
+        #[cfg(windows)]
+        if self.windows_region.is_applied() {
+            return self.palette.border.to_normalized_gamma_f32();
+        }
         [0.0; 4]
     }
 
@@ -8505,15 +8520,13 @@ impl eframe::App for BarApp {
         }
 
         let expanded = self.state.expanded;
-        // The window is transparent; the rounded panel is the only visible surface.
+        let radius = panel_radius(expanded);
+        #[cfg(windows)]
+        self.windows_region.sync(_frame, &ctx, radius);
         let panel_frame = Frame::new()
             .fill(p.panel)
             .stroke(Stroke::new(1.0, p.border))
-            .corner_radius(CornerRadius::same(if expanded {
-                PANEL_RADIUS
-            } else {
-                PILL_RADIUS
-            }))
+            .corner_radius(CornerRadius::same(radius))
             .inner_margin(if expanded {
                 Margin::symmetric(14, 12)
             } else {
@@ -8717,7 +8730,8 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
                 mark,
                 egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear)),
             );
-            Ok(Box::new(BarApp::new(
+            #[cfg_attr(not(windows), allow(unused_mut))]
+            let mut app = BarApp::new(
                 opts,
                 wordmark_light,
                 wordmark_dark,
@@ -8728,7 +8742,16 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
                 state_path,
                 initial_position,
                 tray,
-            )))
+            );
+            #[cfg(windows)]
+            if let Some(window) = cc.winit_window() {
+                app.windows_region.sync_initial(
+                    window,
+                    cc.egui_ctx.pixels_per_point(),
+                    panel_radius(app.state.expanded),
+                );
+            }
+            Ok(Box::new(app))
         }),
     );
 
