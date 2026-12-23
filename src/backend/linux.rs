@@ -775,6 +775,7 @@ impl Linux {
         if let Some(desktop) = &self.monitor.x11 {
             return desktop.layout.position(cursor);
         }
+        self.monitor.check_hyprland_pointer(cursor)?;
         Ok(self.monitor.position(cursor))
     }
 
@@ -847,6 +848,7 @@ impl Linux {
     }
 
     async fn ensure_output_cursor(&mut self) -> Result<()> {
+        self.monitor.check_hyprland_pointer(self.cursor)?;
         if self.niri() {
             self.move_to(self.cursor).await?;
         }
@@ -855,6 +857,9 @@ impl Linux {
 
     async fn button(&mut self, button: &str, down: bool) -> Result<()> {
         let code = keys::button(button)?;
+        if down {
+            self.monitor.check_hyprland_pointer(self.cursor)?;
+        }
         if self.portal_scoped() {
             self.ensure_portal_pointer()?;
             if down {
@@ -1562,6 +1567,9 @@ impl Linux {
                 desktop.layout.check_segment(previous, next)?;
                 previous = next;
             }
+        }
+        for &point in &path {
+            self.monitor.check_hyprland_pointer(point)?;
         }
         if cmd.get("from").is_some() || self.x11() {
             self.move_to(start).await?;

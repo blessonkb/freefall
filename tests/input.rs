@@ -1374,19 +1374,26 @@ fn hyprland_multi_monitor_scopes_virtual_pointer() -> Result<()> {
             "all",
         ]);
         let mut all = Backend::open(&all_opts).await?;
-        all.execute(&json!({"type":"computer.click","x":473,"y":360}))
+        // The center maps to (-240, 1280), below the shorter DP-1.
+        let gap = all
+            .execute(&json!({"type":"computer.click","x":473,"y":360}))
+            .await
+            .unwrap_err();
+        assert!(gap.to_string().contains("outside available"), "{gap:#}");
+        assert!(!fs::read_to_string("calls")?.contains("dispatch"));
+        all.execute(&json!({"type":"computer.click","x":473,"y":180}))
             .await?;
         all.reset().await?;
         assert_eq!(fs::read_to_string("output")?, "\n");
         assert_eq!(
             wayland_packets()?,
             [
-                json!({"op":"move","x":473,"y":360,"width":946,"height":720,"transform":"Normal"}),
+                json!({"op":"move","x":473,"y":180,"width":946,"height":720,"transform":"Normal"}),
                 json!({"op":"button","code":272,"down":true}),
                 json!({"op":"button","code":272,"down":false}),
             ]
         );
-        assert!(fs::read_to_string("calls")?.contains("hyprctl dispatch movecursor -240 1280\n"));
+        assert!(fs::read_to_string("calls")?.contains("hyprctl dispatch movecursor -240 640\n"));
         Ok(())
     })
 }
