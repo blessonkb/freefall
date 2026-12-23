@@ -3973,6 +3973,8 @@ struct BarApp {
     requested_size: Vec2,
     requested_at: Instant,
     resize_retries: u8,
+    /// The wrong size the window last had; a different one restarts the retries.
+    refused_size: Vec2,
     mic_smoother: MicLevelSmoother,
     last_confirm_id: Option<String>,
     copied_until: Option<(&'static str, Instant)>,
@@ -4030,6 +4032,7 @@ impl BarApp {
             requested_size: Vec2::new(BAR_WIDTH_COMPACT, BAR_HEIGHT_INITIAL),
             requested_at: Instant::now(),
             resize_retries: 0,
+            refused_size: Vec2::ZERO,
             mic_smoother: MicLevelSmoother::default(),
             last_confirm_id: None,
             copied_until: None,
@@ -7378,14 +7381,22 @@ impl BarApp {
             // `viewport().inner_rect` is always empty on Wayland; the drawable area is not.
             let actual = ctx.input(|i| i.viewport_rect().size());
             let mismatched = (actual - size).abs().max_elem() > 1.0;
+            let elapsed = now.saturating_duration_since(self.requested_at);
             if !mismatched {
-                self.resize_retries = 0;
+                // winit applies a Wayland resize locally before the compositor can override it,
+                // so only a size that has held ends the retries.
+                if elapsed >= RESIZE_RETRY_DELAY {
+                    self.resize_retries = 0;
+                }
                 return;
+            }
+            if (actual - self.refused_size).abs().max_elem() > 1.0 {
+                self.refused_size = actual;
+                self.resize_retries = 0;
             }
             if self.resize_retries >= MAX_RESIZE_RETRIES {
                 return;
             }
-            let elapsed = now.saturating_duration_since(self.requested_at);
             if elapsed < RESIZE_RETRY_DELAY {
                 ctx.request_repaint_after(RESIZE_RETRY_DELAY.saturating_sub(elapsed));
                 return;
@@ -12129,6 +12140,90 @@ mod tests {
             .0
         );
         assert_eq!(app.resize_retries, 0);
+    }
+
+    #[test]
+    fn fit_size_retry_limit_applies_per_refused_size() {
+        let opts = Options::parse_from(["freefall", "--bar"]);
+        let ctx = egui::Context::default();
+        let (mut app, _rx) = test_bar_app(&ctx, opts);
+        let target = Vec2::new(752.0, 180.0);
+        let stale = Vec2::new(BAR_WIDTH_COMPACT, BAR_HEIGHT_INITIAL);
+        let run_fit = |app: &mut BarApp, actual: Vec2, at: Instant| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, actual)),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |_| {
+                app.fit_size_at(&ctx, target.x, target.y, at);
+            });
+            out.textures_delta.clear();
+            out.viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .is_some_and(|vp| vp.commands.contains(&ViewportCommand::InnerSize(target)))
+        };
+
+        // Each request takes effect for one frame before the compositor restores its own size.
+        let t0 = Instant::now();
+        let mut requests = 0;
+        for attempt in 0..u32::from(MAX_RESIZE_RETRIES) * 2 {
+            let at = t0 + RESIZE_RETRY_DELAY * attempt;
+            if run_fit(&mut app, stale, at) {
+                requests += 1;
+                assert!(!run_fit(&mut app, target, at + Duration::from_millis(5)));
+            }
+        }
+        assert_eq!(requests, u32::from(MAX_RESIZE_RETRIES) + 1);
+
+        // Leaving a layout that forced one size, such as tiling, gets a fresh set of retries.
+        let at = t0 + RESIZE_RETRY_DELAY * u32::from(MAX_RESIZE_RETRIES) * 3;
+        assert!(run_fit(&mut app, Vec2::new(410.0, 50.0), at));
+    }
+
+    #[test]
+    fn collapsed_bar_opens_at_its_content_size_and_keeps_it_while_typing() {
+        let opts = Options::parse_from(["freefall", "--bar", "--bar-theme", "dark"]);
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx);
+        let (mut app, _rx) = test_bar_app(&ctx, opts);
+        configure_visuals(&ctx, &app.palette);
+        let initial = Vec2::new(BAR_WIDTH_COMPACT, BAR_HEIGHT_INITIAL);
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut run = |app: &mut BarApp, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, initial)),
+                focused: true,
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| eframe::App::ui(app, ui, &mut frame));
+            out.textures_delta.clear();
+            let resized = out.viewport_output.values().any(|vp| {
+                vp.commands
+                    .iter()
+                    .any(|cmd| matches!(cmd, ViewportCommand::InnerSize(_)))
+            });
+            assert!(!resized, "bar asked for {:?}", app.requested_size);
+        };
+
+        run(&mut app, vec![]);
+        run(&mut app, vec![]);
+
+        let prompt = Pos2::new(80.0, BAR_HEIGHT_INITIAL / 2.0);
+        let button = |pressed| egui::Event::PointerButton {
+            pos: prompt,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        run(
+            &mut app,
+            vec![egui::Event::PointerMoved(prompt), button(true)],
+        );
+        run(&mut app, vec![button(false)]);
+        run(&mut app, vec![egui::Event::Text("open the log".into())]);
+        run(&mut app, vec![]);
+        assert_eq!(app.state.prompt_draft, "open the log");
     }
 
     #[test]
