@@ -6010,17 +6010,32 @@ impl BarApp {
 
         if is_windows_mode {
             use crate::config::ActionSpeed;
-            ui.horizontal_wrapped(|ui| {
+            ui.horizontal(|ui| {
                 row_label(ui, p, "Action speed");
-                for (mode, label) in [
-                    (ActionSpeed::Deliberate, "Deliberate"),
-                    (ActionSpeed::Balanced, "Balanced"),
-                    (ActionSpeed::Fast, "Fast"),
-                ] {
-                    *save_immediate |= ui.selectable_value(&mut s.windows_action_speed, mode, label)
-                        .on_hover_text("Applies to pointer motion, clicks and typing on the next connection. Reasoning effort stays the same.")
-                        .changed();
-                }
+                segmented(ui, p, |ui| {
+                    for (speed, label) in [
+                        (ActionSpeed::Deliberate, "deliberate"),
+                        (ActionSpeed::Balanced, "balanced"),
+                        (ActionSpeed::Fast, "fast"),
+                    ] {
+                        let tint = if s.windows_action_speed == speed {
+                            p.segment_on()
+                        } else {
+                            p.segment_off()
+                        };
+                        if button(ui, label, tint, Lead::None, true, ButtonSpec::SEGMENT)
+                            .on_hover_text(
+                                "Pace of pointer motion, clicks and typing. \
+                                 Applies on the next connection.",
+                            )
+                            .clicked()
+                            && s.windows_action_speed != speed
+                        {
+                            s.windows_action_speed = speed;
+                            *save_immediate = true;
+                        }
+                    }
+                });
             });
         }
 

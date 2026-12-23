@@ -71,6 +71,8 @@ pub struct Windows {
     #[cfg(test)]
     text_events: Option<Vec<String>>,
     #[cfg(test)]
+    moves: Vec<Cursor>,
+    #[cfg(test)]
     fail_input: bool,
     pub modifiers: Vec<String>,
     pending_keys: Vec<EnigoKey>,
@@ -128,6 +130,8 @@ impl Windows {
             #[cfg(test)]
             text_events: None,
             #[cfg(test)]
+            moves: vec![],
+            #[cfg(test)]
             fail_input: false,
             modifiers: vec![],
             pending_keys: vec![],
@@ -180,6 +184,7 @@ impl Windows {
         if self.key_events.is_some() {
             ensure!(!self.fail_input, "Injected Windows input failure");
             self.cursor = cursor;
+            self.moves.push(cursor);
             return Ok(());
         }
         let (sx, sy) = self.monitor.position(cursor);
@@ -390,38 +395,36 @@ impl Windows {
         self.press(key, mods).await
     }
 
+    /// Where the pointer is now. Local input or a display change can make the
+    /// last commanded position stale.
     fn motion_origin(&self) -> Cursor {
+        #[cfg(test)]
+        if self.key_events.is_some() {
+            return self.cursor;
+        }
         #[cfg(windows)]
-        if self.speed != ActionSpeed::Fast {
-            #[cfg(test)]
-            if self.key_events.is_some() {
-                return self.cursor;
-            }
+        {
             use windows_sys::Win32::{Foundation::POINT, UI::WindowsAndMessaging::GetCursorPos};
             let mut point = POINT::default();
-            // A local move or a display change can make the last target stale.
             if unsafe { GetCursorPos(&mut point) } != 0 {
-                let origin = self.monitor.position(Cursor { x: 0, y: 0 });
-                let (width, height) = *self.monitor.dimensions.read().unwrap();
-                let screen = self.monitor.screen;
-                let axis = |value: i32, offset: i32, pixels: u32, extent: u32| {
-                    let position = i64::from(value) - i64::from(offset);
-                    (position as f64 * f64::from(extent) / f64::from(pixels.max(1)))
-                        .round()
-                        .clamp(0., f64::from(extent.saturating_sub(1))) as u32
-                };
-                return Cursor {
-                    x: axis(point.x, origin.0, width, screen.width),
-                    y: axis(point.y, origin.1, height, screen.height),
-                };
+                return self.monitor.cursor_at((point.x, point.y));
             }
         }
         self.cursor
     }
 
     async fn glide(&mut self, end: Cursor, drag: bool) -> Result<()> {
-        let start = self.motion_origin();
-        let steps = self.speed.steps(drag);
+        let start = if self.speed == ActionSpeed::Fast {
+            self.cursor
+        } else {
+            self.motion_origin()
+        };
+        let mut steps = self.speed.steps(drag);
+        if !drag {
+            // Drags keep every step because apps need time to recognize the gesture.
+            let distance = start.x.abs_diff(end.x).max(start.y.abs_diff(end.y));
+            steps = steps.min(distance.max(1));
+        }
         for step in 1..=steps {
             if steps > 1 {
                 sleep(Duration::from_millis(15)).await;
@@ -927,6 +930,72 @@ mod tests {
                 assert_eq!(previous, end);
             }
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fast_keeps_direct_moves_and_the_original_drag_path() -> Result<()> {
+        let mut win = recording_input();
+        let start = tokio::time::Instant::now();
+        win.execute("computer.move", &json!({"x":80, "y":0}))
+            .await?;
+        win.execute("computer.click", &json!({"x":0, "y":8, "count":3}))
+            .await?;
+        win.execute("computer.text", &json!({"text":"a long line of text"}))
+            .await?;
+        assert_eq!(win.moves, [Cursor { x: 80, y: 0 }, Cursor { x: 0, y: 8 }]);
+        assert_eq!(win.text_events.as_ref().unwrap().len(), 1);
+        assert_eq!(start.elapsed(), Duration::ZERO);
+
+        win.moves.clear();
+        win.execute("computer.drag", &json!({"x":80, "y":0}))
+            .await?;
+        let path: Vec<_> = (1..=8)
+            .map(|i| Cursor {
+                x: i * 10,
+                y: 8 - i,
+            })
+            .collect();
+        assert_eq!(win.moves, path);
+        assert_eq!(start.elapsed(), Duration::from_millis(120));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slower_moves_skip_steps_that_would_not_move_the_pointer() -> Result<()> {
+        let mut win = recording_input();
+        win.speed = ActionSpeed::Deliberate;
+        win.cursor = Cursor { x: 100, y: 100 };
+        let start = tokio::time::Instant::now();
+        win.execute("computer.click", &json!({"x":100, "y":100}))
+            .await?;
+        assert_eq!(win.moves, [Cursor { x: 100, y: 100 }]);
+        assert_eq!(start.elapsed(), Duration::ZERO);
+
+        win.moves.clear();
+        win.execute("computer.move", &json!({"x":103, "y":99}))
+            .await?;
+        assert_eq!(win.moves.len(), 3);
+        assert_eq!(win.cursor, Cursor { x: 103, y: 99 });
+
+        win.moves.clear();
+        win.execute("computer.move", &json!({"x":900, "y":500}))
+            .await?;
+        assert_eq!(win.moves.len(), 16);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_canceled_slow_drag_can_still_release_its_button() -> Result<()> {
+        let mut win = recording_input();
+        win.speed = ActionSpeed::Deliberate;
+        let gesture = json!({"from":{"x":0, "y":0}, "to":{"x":1000, "y":500}});
+        let drag = win.execute("computer.drag", &gesture);
+        assert!(timeout(Duration::from_millis(400), drag).await.is_err());
+        assert!(win.cursor.x > 0 && win.cursor.x < 1000);
+        assert!(win.buttons.contains("left"));
+        win.reset().await;
+        assert!(win.buttons.is_empty());
+        Ok(())
     }
 
     #[tokio::test(start_paused = true)]

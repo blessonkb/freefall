@@ -26,7 +26,7 @@ pub const DEFAULT_MIC: bool = true;
 pub const DEFAULT_AUTO_UPDATE: bool = true;
 pub const PLANNER_INTERVAL: std::ops::RangeInclusive<u64> = 5..=3600;
 
-/// Local pacing only. Keep the original direct moves unless explicitly enabled.
+/// How quickly the Windows backend performs pointer, click and typing commands.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ActionSpeed {
